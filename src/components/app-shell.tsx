@@ -99,7 +99,15 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </aside>
 
-      <main className="pb-24 lg:ml-64 lg:pb-0">{children}</main>
+      <main
+        className={
+          pathname === "/timeline"
+            ? "h-[calc(100svh-4rem)] overflow-hidden pb-0 lg:ml-64 lg:h-svh"
+            : "pb-24 lg:ml-64 lg:pb-0"
+        }
+      >
+        {children}
+      </main>
 
       <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-border bg-background/95 px-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] pt-1 backdrop-blur lg:hidden">
         {items.map(({ href, label, icon }) => navItem(href, label, icon, true))}

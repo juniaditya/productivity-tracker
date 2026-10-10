@@ -1,5 +1,3 @@
-import { LiveDataBadge } from "@/components/live-data-badge";
-import { PageHeader } from "@/components/page-header";
 import { TimelineEditor } from "@/components/timeline-editor";
 import { dateKeyInTimeZone, sundayWeekRange } from "@/lib/date";
 import { createClient } from "@/lib/supabase/server";
@@ -24,22 +22,14 @@ export default async function TimelinePage() {
     .order("start_minute");
 
   return (
-    <div className="mx-auto max-w-[1600px] px-2 py-4 sm:px-4 lg:px-6 lg:py-6">
-      <PageHeader
-        eyebrow="Timeline"
-        title="Calendar-style time ledger"
-        description="Desktop default 7 hari, HP default 1 hari. Drag untuk pindah, tarik tepi atas/bawah untuk resize, klik block untuk edit detail. Semua waktu tetap snap 15 menit."
-        action={<LiveDataBadge />}
+    <div className="h-full min-h-0 overflow-hidden">
+      <TimelineEditor
+        initialDate={today}
+        initialRangeStart={range.start}
+        timezone={timezone}
+        initialCategories={(categories ?? []) as Category[]}
+        initialBlocks={(blocks ?? []) as TimeBlock[]}
       />
-      <div className="mt-4">
-        <TimelineEditor
-          initialDate={today}
-          initialRangeStart={range.start}
-          timezone={timezone}
-          initialCategories={(categories ?? []) as Category[]}
-          initialBlocks={(blocks ?? []) as TimeBlock[]}
-        />
-      </div>
     </div>
   );
 }

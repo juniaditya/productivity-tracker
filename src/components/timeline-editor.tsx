@@ -2,7 +2,6 @@
 
 import {
   CalendarDays,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock3,
@@ -28,7 +27,7 @@ import {
   shiftDateKey,
   sundayWeekRange,
 } from "@/lib/date";
-import { formatDuration, minuteLabel } from "@/lib/format";
+import { minuteLabel } from "@/lib/format";
 import { createClient } from "@/lib/supabase/client";
 import type { Category, TimeBlock } from "@/lib/types";
 
@@ -289,21 +288,6 @@ export function TimelineEditor({
     [blocks, visibleDates],
   );
 
-  const dayTotals = useMemo(() => {
-    const totals = new Map<string, number>();
-    for (const block of blocks.filter((item) => item.activity_date === selectedDate)) {
-      totals.set(block.category_id, (totals.get(block.category_id) ?? 0) + block.end_minute - block.start_minute);
-    }
-    return totals;
-  }, [blocks, selectedDate]);
-
-  const selectedCoverage = useMemo(() => {
-    const occupied = new Set<number>();
-    for (const block of blocks.filter((item) => item.activity_date === selectedDate)) {
-      for (let minute = block.start_minute; minute < block.end_minute; minute += SNAP) occupied.add(minute);
-    }
-    return occupied.size * SNAP;
-  }, [blocks, selectedDate]);
 
   useEffect(() => {
     const widthMedia = window.matchMedia("(max-width: 767px)");
@@ -897,8 +881,8 @@ export function TimelineEditor({
       : formatDateKey(selectedDate, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 
   return (
-    <div onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerCancel}>
-      <div className="rounded-xl border border-border bg-card p-3 sm:p-4">
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden" onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerCancel}>
+      <div className="shrink-0 border-b border-border bg-card p-3 sm:p-4">
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -997,18 +981,26 @@ export function TimelineEditor({
             <Plus className="size-3.5" /> New block
           </button>
         </div>
-        <div className="mt-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs leading-5 text-muted-foreground md:hidden">
-          <span className="font-semibold text-foreground">HP:</span> scroll Timeline seperti biasa. Tap blok untuk edit. Hold sekitar 0,4 detik sampai move mode aktif, lepas jari, lalu drag blok. Tap area kosong untuk membuat aktivitas baru.
-        </div>
       </div>
 
-      {error ? <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">{error}</div> : null}
-      {message ? <div className="mt-3 inline-flex items-center gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-300"><CheckCircle2 className="size-4" /> {message}</div> : null}
+      {(error || message) ? (
+        <div className="pointer-events-none absolute right-3 top-[7.5rem] z-[70] max-w-sm sm:top-[6.5rem]">
+          {error ? (
+            <div className="rounded-lg border border-rose-500/30 bg-background/95 px-3 py-2 text-sm text-rose-700 shadow-lg backdrop-blur dark:text-rose-300">
+              {error}
+            </div>
+          ) : (
+            <div className="rounded-lg border border-emerald-500/25 bg-background/95 px-3 py-2 text-sm text-emerald-700 shadow-lg backdrop-blur dark:text-emerald-300">
+              {message}
+            </div>
+          )}
+        </div>
+      ) : null}
 
-      <section className="mt-4 overflow-hidden rounded-xl border border-border bg-card">
+      <section className="min-h-0 flex-1 overflow-hidden border-x border-b border-border bg-card">
         <div
           ref={scrollRef}
-          className="max-h-[74vh] overflow-auto overscroll-contain"
+          className="h-full overflow-auto overscroll-contain"
           style={{ WebkitOverflowScrolling: "touch", touchAction: "pan-x pan-y" }}
         >
           <div className={viewMode === "week" ? "min-w-[980px]" : "min-w-0"}>
@@ -1164,26 +1156,6 @@ export function TimelineEditor({
         </div>
       </section>
 
-      <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-border bg-card p-4">
-          <p className="text-xs font-medium text-muted-foreground">Selected day</p>
-          <p className="mt-1 text-sm font-semibold">{formatCompactDate(selectedDate)}</p>
-        </div>
-        <div className="rounded-xl border border-border bg-card p-4">
-          <p className="text-xs font-medium text-muted-foreground">Coverage</p>
-          <p className="mt-1 font-mono text-sm font-semibold">{formatDuration(selectedCoverage)} · {Math.round((selectedCoverage / 1440) * 100)}%</p>
-        </div>
-        <div className="rounded-xl border border-border bg-card p-4 sm:col-span-2">
-          <p className="text-xs font-medium text-muted-foreground">Activity time</p>
-          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1.5">
-            {Array.from(dayTotals.entries()).length ? Array.from(dayTotals.entries()).sort((a, b) => b[1] - a[1]).map(([categoryId, minutes]) => {
-              const category = categoryMap.get(categoryId);
-              if (!category) return null;
-              return <span key={categoryId} className="inline-flex items-center gap-1.5 text-xs"><span className="size-2 rounded-full" style={{ backgroundColor: category.color }} />{category.name}<span className="font-mono text-muted-foreground">{formatDuration(minutes)}</span></span>;
-            }) : <span className="text-xs text-muted-foreground">Belum ada aktivitas.</span>}
-          </div>
-        </div>
-      </div>
 
       {editingId && editorDraft ? (
         <div className="fixed inset-0 z-[90] flex items-end justify-center bg-black/45 p-0 backdrop-blur-[2px] sm:items-center sm:p-4" onMouseDown={(event) => { if (event.currentTarget === event.target) closeEditor(); }}>
