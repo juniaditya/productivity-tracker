@@ -14,24 +14,24 @@ import {
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import {
-  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { TimelineBlockEditor } from "@/components/timeline-block-editor";
+import { type Draft, draftEnd, TimelinePopup } from "@/components/timeline-popup";
 import {
   dateKeyInTimeZone,
   formatDateKey,
   shiftDateKey,
   sundayWeekRange,
 } from "@/lib/date";
-import { minuteLabel, textColor } from "@/lib/format";
+import { formatDuration, minuteLabel, textColor } from "@/lib/format";
 import { createClient } from "@/lib/supabase/client";
-import { type DayBlock, fits, gapAt, mergeDay, sameBlocks } from "@/lib/timeline";
+import { categoryHabits, type DayBlock, draftAt, fits, mergeDay, nextFree, resizeEdge, roomAt, sameBlocks } from "@/lib/timeline";
 import type { Category, TimeBlock } from "@/lib/types";
 
 type ViewMode = "week" | "day";
@@ -40,40 +40,25 @@ type CalendarBlock = TimeBlock & {
   client_id: string;
 };
 
-type Interaction =
-  | {
-      type: "create";
-      pointerId: number;
-      blockId: string;
-      anchorMinute: number;
-      original: CalendarBlock;
-      moved: boolean;
-    }
-  | {
-      type: "move";
-      pointerId: number;
-      blockId: string;
-      original: CalendarBlock;
-      startClientX: number;
-      startClientY: number;
-      moved: boolean;
-    }
-  | {
-      type: "resize-start" | "resize-end";
-      pointerId: number;
-      blockId: string;
-      original: CalendarBlock;
-      moved: boolean;
-    };
+type Popup = { mode: "new"; draft: Draft } | { mode: "edit"; id: string };
 
-type PendingMobileTouch = {
+/** `before` holds the replaced versions, `ids` every activity the step touched. */
+type UndoStep = { before: CalendarBlock[]; ids: string[]; popup: Popup | null; tag?: string };
+
+type Gesture = {
   pointerId: number;
-  blockId: string;
-  startClientX: number;
-  startClientY: number;
+  touch: boolean;
+  date: string;
+  startX: number;
+  startY: number;
+  y: number;
   moved: boolean;
-  longPressed: boolean;
-};
+} & (
+  | { kind: "empty"; anchor: number; room: { from: number; to: number } | null }
+  | { kind: "block"; original: CalendarBlock; moving: boolean }
+  | { kind: "edge"; edge: "start" | "end"; id: string; day: CalendarBlock[] }
+  | { kind: "draft-edge"; edge: "start" | "end"; before: Draft; popup: Popup | null }
+);
 
 type SavePayloadDay = {
   activity_date: string;
@@ -83,7 +68,8 @@ type SavePayloadDay = {
 /** `reload`: another device changed the same hours and both versions cannot stand together. */
 type Failure = { label: string; reload?: boolean };
 
-type Notice = { text: string; error?: boolean; undo?: () => void };
+/** `undoable`: offers to take back the latest step. */
+type Notice = { text: string; error?: boolean; undoable?: boolean };
 
 type Props = {
   initialDate: string;
@@ -91,15 +77,19 @@ type Props = {
   timezone: string;
   initialCategories: Category[];
   initialBlocks: TimeBlock[];
+  recentBlocks: Array<Pick<TimeBlock, "category_id" | "start_minute" | "end_minute">>;
 };
 
-const HOUR_HEIGHT = 64;
-const DAY_HEIGHT = HOUR_HEIGHT * 24;
-const MINUTE_PX = HOUR_HEIGHT / 60;
+/** Height of an hour while an activity is open on a phone; otherwise the whole day fits the screen. */
+const ZOOM_HOUR = 66;
+const MIN_HOUR = 12;
+const PAD = 10;
 const SNAP = 15;
-const MIN_DURATION = 15;
-const MOBILE_HOLD_MS = 420;
-const MOBILE_SCROLL_THRESHOLD = 10;
+const HOLD_MS = 420;
+const DRAG_THRESHOLD = 8;
+/** Shorter than this, an activity is hard to hit, so taps close by count too. */
+const EASY_TAP_PX = 22;
+const TAP_MARGIN_PX = 9;
 const SAVE_DELAY_MS = 550;
 const RETRY_DELAY_MS = 15_000;
 const BLOCK_COLUMNS = "id,activity_date,start_minute,end_minute,category_id,title,note,source";
@@ -130,9 +120,23 @@ function clampBlockStart(value: number, duration: number) {
   return Math.max(0, Math.min(1440 - duration, snapMinute(value)));
 }
 
-function minutesFromPointer(clientY: number, grid: HTMLElement) {
+/** Read from the screen, so it also holds while the calendar is zooming. */
+function minuteAt(clientY: number, grid: HTMLElement) {
   const rect = grid.getBoundingClientRect();
-  return snapMinute((clientY - rect.top) / MINUTE_PX);
+  return ((clientY - rect.top) / rect.height) * 1440;
+}
+
+/** A length on the calendar. `--hour` changes while the calendar zooms. */
+const at = (minute: number, extra = 0) => `calc(var(--hour, 28px) * ${minute / 60} + ${extra}px)`;
+
+function gapsBetween(blocks: CalendarBlock[]) {
+  const gaps: Array<{ from: number; to: number }> = [];
+  let covered: number | null = null;
+  for (const block of [...blocks].sort((a, b) => a.start_minute - b.start_minute)) {
+    if (covered !== null && block.start_minute > covered) gaps.push({ from: covered, to: block.start_minute });
+    covered = Math.max(covered ?? 0, block.end_minute);
+  }
+  return gaps;
 }
 
 function overlaps(a: CalendarBlock, b: CalendarBlock) {
@@ -232,12 +236,9 @@ export function TimelineEditor({
   timezone,
   initialCategories,
   initialBlocks,
+  recentBlocks,
 }: Props) {
   const router = useRouter();
-  const activeCategories = useMemo(
-    () => initialCategories.filter((category) => category.is_active),
-    [initialCategories],
-  );
   const categoryMap = useMemo(
     () => new Map(initialCategories.map((category) => [category.id, category])),
     [initialCategories],
@@ -249,8 +250,11 @@ export function TimelineEditor({
   const [rangeStart, setRangeStart] = useState(initialRangeStart);
   const [viewMode, setViewMode] = useState<ViewMode>("week");
   const viewTouched = useRef(false);
-  const [selectedCategory, setSelectedCategory] = useState(activeCategories[0]?.id ?? "");
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [popup, setPopup] = useState<Popup | null>(null);
+  const [sweep, setSweep] = useState<{ date: string; start: number; end: number } | null>(null);
+  const [undoSteps, setUndoSteps] = useState<UndoStep[]>([]);
+  const [revision, setRevision] = useState(0);
+  const habits = useMemo(() => categoryHabits(recentBlocks), [recentBlocks]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
@@ -267,14 +271,21 @@ export function TimelineEditor({
   // Saves without a confirmed answer: the server may hold them even though we saw a failure.
   const attemptsRef = useRef<Record<string, DayBlock[]>>({});
   const saveChain = useRef<Promise<boolean>>(Promise.resolve(true));
-  const interactionRef = useRef<Interaction | null>(null);
-  const pendingMobileTouchRef = useRef<PendingMobileTouch | null>(null);
-  const longPressTimerRef = useRef<number | null>(null);
+  const gestureRef = useRef<Gesture | null>(null);
+  const holdTimerRef = useRef<number | null>(null);
   const timelineGridRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const weekHeaderRef = useRef<HTMLDivElement | null>(null);
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const openerRef = useRef<Element | null>(null);
+  const hourRef = useRef(0);
+  const zoomFrameRef = useRef(0);
+  const backGuardRef = useRef(false);
+  const [viewHeight, setViewHeight] = useState(0);
+  const [popupHeight, setPopupHeight] = useState(0);
   const [, setClockTick] = useState(0);
-  const [isMobileInput, setIsMobileInput] = useState(false);
-  const [armedBlockId, setArmedBlockId] = useState<string | null>(null);
+  const [compact, setCompact] = useState(false);
 
   const rangeEnd = shiftDateKey(rangeStart, 6);
   const weekDates = Array.from({ length: 7 }, (_, index) => shiftDateKey(rangeStart, index));
@@ -282,27 +293,168 @@ export function TimelineEditor({
   const todayKey = dateKeyInTimeZone(new Date(), timezone);
   const currentMinute = getCurrentMinute(timezone);
   const visibleBlocks = blocks.filter((block) => visibleDates.includes(block.activity_date));
-  const editingBlock = blocks.find((block) => block.client_id === editingId);
+  const editing = popup?.mode === "edit" ? blocks.find((block) => block.client_id === popup.id) ?? null : null;
+  const draft = popup?.mode === "new" ? popup.draft : null;
+  const open = Boolean(editing || draft);
+  const subject = editing
+    ? { date: editing.activity_date, start: editing.start_minute, end: editing.end_minute }
+    : draft ? { date: draft.date, start: draft.start, end: draftEnd(draft) } : null;
+  const popupKey = popup?.mode === "edit" ? popup.id : popup?.mode ?? null;
+
+  // The whole day fits the screen. A very low screen scrolls instead of becoming unreadable.
+  const fitHour = Math.max(MIN_HOUR, (viewHeight - 2 * PAD) / 24);
+  const scrolls = viewHeight > 0 && fitHour === MIN_HOUR;
+  const zoomed = compact && open;
+  const hour = zoomed ? ZOOM_HOUR : fitHour;
 
   useEffect(() => {
-    const widthMedia = window.matchMedia("(max-width: 767px)");
-    const pointerMedia = window.matchMedia("(pointer: coarse)");
+    const narrow = window.matchMedia("(max-width: 767px)");
+    // A phone on its side has no room for a popup below the calendar, so it goes beside it.
+    const low = window.matchMedia("(max-height: 500px)");
     const apply = () => {
-      if (!viewTouched.current) setViewMode(widthMedia.matches ? "day" : "week");
-      setIsMobileInput(widthMedia.matches && pointerMedia.matches);
+      if (!viewTouched.current) setViewMode(narrow.matches || low.matches ? "day" : "week");
+      setCompact(narrow.matches && !low.matches);
     };
     apply();
-    widthMedia.addEventListener("change", apply);
-    pointerMedia.addEventListener("change", apply);
-    return () => {
-      widthMedia.removeEventListener("change", apply);
-      pointerMedia.removeEventListener("change", apply);
+    for (const media of [narrow, low]) media.addEventListener("change", apply);
+    return () => { for (const media of [narrow, low]) media.removeEventListener("change", apply); };
+  }, []);
+
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const measure = () => setViewHeight(scroller.clientHeight - (weekHeaderRef.current?.offsetHeight ?? 0));
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroller);
+    measure();
+    return () => observer.disconnect();
+  }, [viewMode]);
+
+  useLayoutEffect(() => {
+    const panel = popupRef.current;
+    if (!panel) return;
+    const observer = new ResizeObserver(() => setPopupHeight(panel.offsetHeight));
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [popupKey]);
+
+  /** Moves the calendar to an hour height and scroll position together, so the day never jumps. */
+  function zoomTo(nextHour: number, nextScroll: number) {
+    const scroller = scrollRef.current;
+    const grid = timelineGridRef.current;
+    if (!scroller || !grid) return;
+    cancelAnimationFrame(zoomFrameRef.current);
+    const fromHour = hourRef.current;
+    const fromScroll = scroller.scrollTop;
+    const apply = (part: number) => {
+      hourRef.current = fromHour + (nextHour - fromHour) * part;
+      contentRef.current?.style.setProperty("--hour", `${hourRef.current}px`);
+      scroller.scrollTop = fromScroll + (nextScroll - fromScroll) * part;
     };
+    if (!fromHour || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return apply(1);
+    const began = performance.now();
+    const frame = (time: number) => {
+      const part = Math.min(1, Math.max(0, (time - began) / 200));
+      apply(1 - (1 - part) ** 3);
+      if (part < 1) zoomFrameRef.current = requestAnimationFrame(frame);
+    };
+    zoomFrameRef.current = requestAnimationFrame(frame);
+  }
+
+  useEffect(() => () => cancelAnimationFrame(zoomFrameRef.current), []);
+
+  const subjectStart = subject?.start;
+  const subjectEnd = subject?.end;
+  const subjectDate = subject?.date;
+
+  // Fits the day, or on a phone zooms in and keeps the open activity above the popup.
+  const aim = useEffectEvent(() => {
+    const scroller = scrollRef.current;
+    const content = contentRef.current;
+    if (!scroller || !content || !viewHeight) return;
+    const cover = zoomed && popupRef.current
+      ? Math.max(0, scroller.getBoundingClientRect().bottom - (window.innerHeight - popupRef.current.offsetHeight))
+      : 0;
+    content.style.paddingBottom = `${PAD + cover}px`;
+    if (gestureRef.current?.kind === "edge" || gestureRef.current?.kind === "draft-edge") return;
+    if (!zoomed || subjectStart === undefined || subjectEnd === undefined) {
+      const first = !hourRef.current;
+      zoomTo(hour, !scrolls ? 0 : first ? Math.max(0, currentMinute / 60 * hour - viewHeight / 2) : scroller.scrollTop);
+      return;
+    }
+    const room = viewHeight - cover;
+    const top = PAD + subjectStart / 60 * hour;
+    const bottom = PAD + subjectEnd / 60 * hour;
+    const now = scroller.scrollTop;
+    if (hourRef.current === hour && bottom - now <= room - 48 && (top >= now + 8 || bottom - top > room - 96)) return;
+    const next = bottom - top < room - 96 ? (top + bottom - room) / 2 : bottom - room + 48;
+    zoomTo(hour, Math.max(0, Math.min(2 * PAD + 24 * hour - room, next)));
+  });
+
+  useLayoutEffect(() => { aim(); }, [hour, viewHeight, popupKey, popupHeight, subjectStart, subjectEnd, revision]);
+
+  const beside = open && !compact && viewMode === "week";
+  const placePopup = useEffectEvent(() => {
+    const panel = popupRef.current;
+    const grid = timelineGridRef.current?.getBoundingClientRect();
+    if (!panel || !grid || !beside || subjectDate === undefined || subjectStart === undefined) return;
+    const column = grid.width / 7;
+    const left = grid.left + visibleDates.indexOf(subjectDate) * column;
+    const right = left + column + 10;
+    const x = right + panel.offsetWidth + 8 <= window.innerWidth ? right : left - panel.offsetWidth - 10;
+    const y = grid.top + subjectStart / 1440 * grid.height - 40;
+    panel.style.left = `${Math.max(8, Math.min(window.innerWidth - panel.offsetWidth - 8, x))}px`;
+    panel.style.top = `${Math.max(8, Math.min(window.innerHeight - panel.offsetHeight - 8, y))}px`;
+  });
+
+  // Placed once per activity and day, so its buttons do not run away while the time is adjusted.
+  useLayoutEffect(() => { placePopup(); }, [beside, popupKey, subjectDate, popupHeight, viewHeight]);
+
+  const onOpened = useEffectEvent(() => {
+    if (!popupRef.current?.contains(document.activeElement)) openerRef.current = document.activeElement;
+    popupRef.current?.focus({ preventScroll: true });
+  });
+
+  useEffect(() => { if (popupKey) onOpened(); }, [popupKey]);
+
+  // On a phone or tablet the back button closes the popup: an extra history entry absorbs it.
+  useEffect(() => {
+    if (!open || backGuardRef.current || !(compact || window.matchMedia("(pointer: coarse)").matches)) return;
+    backGuardRef.current = true;
+    window.history.pushState(null, "", window.location.href);
+  }, [open, compact]);
+
+  const onBack = useEffectEvent(() => {
+    if (!backGuardRef.current) return;
+    backGuardRef.current = false;
+    if (popup) closePopup();
+    else window.history.back();
+  });
+
+  useEffect(() => {
+    const handle = () => onBack();
+    window.addEventListener("popstate", handle);
+    return () => window.removeEventListener("popstate", handle);
+  }, []);
+
+  const onKey = useEffectEvent((event: KeyboardEvent) => {
+    if (event.key === "Escape" && popup && !gestureRef.current) return closePopup();
+    const typing = event.target instanceof HTMLElement && event.target.closest("input, textarea, select");
+    if (event.key.toLowerCase() === "z" && (event.ctrlKey || event.metaKey) && !event.shiftKey && !typing && undoSteps.length) {
+      event.preventDefault();
+      undo();
+    }
+  });
+
+  useEffect(() => {
+    const handle = (event: KeyboardEvent) => onKey(event);
+    window.addEventListener("keydown", handle);
+    return () => window.removeEventListener("keydown", handle);
   }, []);
 
   useEffect(() => {
     return () => {
-      if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+      if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
     };
   }, []);
 
@@ -310,14 +462,6 @@ export function TimelineEditor({
     const timer = window.setInterval(() => setClockTick((value) => value + 1), 60_000);
     return () => window.clearInterval(timer);
   }, []);
-
-  useEffect(() => {
-    if (!scrollRef.current) return;
-    const targetMinute = visibleDates.includes(todayKey) ? Math.max(0, currentMinute - 120) : 240;
-    scrollRef.current.scrollTop = targetMinute * MINUTE_PX;
-    // Scroll only on the first calendar mount / range change, not every minute.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rangeStart, viewMode]);
 
   useEffect(() => {
     if (!notice) return;
@@ -365,10 +509,47 @@ export function TimelineEditor({
 
   /** Blocks without the drag in progress: a half-finished position is never saved. */
   function settledBlocks() {
-    const interaction = interactionRef.current;
-    if (!interaction) return blocksRef.current;
-    if (interaction.type === "create") return blocksRef.current.filter((block) => block.client_id !== interaction.blockId);
-    return blocksRef.current.map((block) => (block.client_id === interaction.blockId ? interaction.original : block));
+    const gesture = gestureRef.current;
+    const originals = gesture?.kind === "edge" ? gesture.day : gesture?.kind === "block" ? [gesture.original] : [];
+    if (!originals.length) return blocksRef.current;
+    const byId = new Map(originals.map((block) => [block.client_id, block]));
+    return blocksRef.current.map((block) => byId.get(block.client_id) ?? block);
+  }
+
+  /** Every change by the user goes through here: it is saved and can be undone. */
+  function commit(next: CalendarBlock[], from = blocksRef.current, tag?: string) {
+    const was = new Map(from.map((block) => [block.client_id, block]));
+    const is = new Map(next.map((block) => [block.client_id, block]));
+    const same = (a: CalendarBlock, b?: CalendarBlock) => Boolean(b) && a.activity_date === b!.activity_date && sameBlocks([normalize(a)], [normalize(b!)]);
+    const before = from.filter((block) => !same(block, is.get(block.client_id)));
+    const after = next.filter((block) => !same(block, was.get(block.client_id)));
+    replaceBlocks(next);
+    if (!before.length && !after.length) return;
+    markDatesDirty(...new Set([...before, ...after].map((block) => block.activity_date)));
+    setUndoSteps((steps) => tag && steps.at(-1)?.tag === tag
+      ? steps
+      : [...steps.slice(-49), { before, ids: [...before, ...after].map((block) => block.client_id), popup, tag }]);
+    setNotice(null);
+  }
+
+  function undo() {
+    const step = undoSteps.at(-1);
+    if (!step) return;
+    const next = [...blocksRef.current.filter((block) => !step.ids.includes(block.client_id)), ...step.before];
+    const dates = new Set([...step.before, ...blocksRef.current.filter((block) => step.ids.includes(block.client_id))].map((block) => block.activity_date));
+    if ([...dates].some((date) => !fits(byDate(next, date)))) {
+      setNotice({ text: TOO_MANY, error: true });
+      return;
+    }
+    replaceBlocks(next);
+    if (dates.size) markDatesDirty(...dates);
+    setUndoSteps((steps) => steps.slice(0, -1));
+    setNotice(null);
+    setRevision((value) => value + 1);
+    // A closed popup stays closed; an open one returns to what it showed before the step.
+    const back = popup && (step.popup ?? popup);
+    if (back?.mode === "edit" && !next.some((block) => block.client_id === back.id)) setPopup(null);
+    else setPopup(back);
   }
 
   function serializeDate(date: string): SavePayloadDay {
@@ -481,12 +662,15 @@ export function TimelineEditor({
     return () => {
       types.forEach((type) => window.removeEventListener(type, handle));
       document.removeEventListener("visibilitychange", handle);
+      // The browser's back button leaves without the flush that the menu does.
+      handle(new Event("pagehide"));
     };
   }, []);
 
   const onNavigate = useEffectEvent(async (href: string) => {
     if (await queueSave()) {
-      router.push(href);
+      if (backGuardRef.current) router.replace(href);
+      else router.push(href);
       return;
     }
     window.dispatchEvent(new Event("focus-ledger:navigation-cancelled"));
@@ -516,6 +700,7 @@ export function TimelineEditor({
       attemptsRef.current = {};
       replaceDirty(new Set());
       setFailure(null);
+      setUndoSteps([]);
       return true;
     } catch (error) {
       setNotice({ text: toFailure(error).label === "Menunggu koneksi" ? "Tidak ada koneksi." : "Data gagal dimuat.", error: true });
@@ -527,6 +712,7 @@ export function TimelineEditor({
 
   async function goToDate(date: string) {
     if (!date || loading) return;
+    setPopup(null);
     if (sundayWeekRange(date).start !== rangeStart) {
       if (!(await queueSave())) {
         setNotice({ text: "Perubahan terakhir belum tersimpan.", error: true });
@@ -551,22 +737,15 @@ export function TimelineEditor({
     return visibleDates[index] ?? selectedDate;
   }
 
-  function closeEditor() {
-    const date = editingBlock?.activity_date;
-    setEditingId(null);
-    if (date) void goToDate(date);
-  }
-
-  function clearLongPressTimer() {
-    if (longPressTimerRef.current !== null) {
-      window.clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
+  function closePopup() {
+    const date = editing?.activity_date;
+    // Steps that only adjusted an unsaved activity mean nothing once it is gone.
+    setUndoSteps((steps) => steps.filter((step) => step.ids.length));
+    setPopup(null);
+    if (popupRef.current?.contains(document.activeElement) && openerRef.current instanceof HTMLElement && openerRef.current.isConnected) {
+      openerRef.current.focus({ preventScroll: true });
     }
-  }
-
-  function clearPendingMobileTouch() {
-    clearLongPressTimer();
-    pendingMobileTouchRef.current = null;
+    if (date && date !== selectedDate) void goToDate(date);
   }
 
   const dayBlocksOf = (date: string, exceptId?: string) =>
@@ -575,24 +754,75 @@ export function TimelineEditor({
   /** The current time rounded down to a slot, for today only. */
   const nowOn = (date: string) => (date === todayKey ? Math.floor(currentMinute / SNAP) * SNAP : undefined);
 
-  function addBlockAt(date = selectedDate, minute?: number) {
-    if (!selectedCategory) return;
-    const others = dayBlocksOf(date);
-    const now = nowOn(date);
-    let at = minute;
-    if (at === undefined && now !== undefined) {
-      // The last quarter hour if it is still empty, else after the activity that is running.
-      const last = Math.max(0, now - SNAP);
-      const covering = (at: number) => others.filter((block) => block.start_minute <= at && block.end_minute > at);
-      at = covering(last).length ? Math.max(now, ...covering(now).map((block) => block.end_minute)) : last;
+  function openDraft(date: string, minute: number) {
+    const place = draftAt(dayBlocksOf(date), minute);
+    if (!place) return;
+    setNotice(null);
+    setSelectedDate(date);
+    setPopup({ mode: "new", draft: { date, end: null, ...place } });
+  }
+
+  function openBlock(block: CalendarBlock) {
+    setNotice(null);
+    setSelectedDate(block.activity_date);
+    setPopup({ mode: "edit", id: block.client_id });
+  }
+
+  /** The button and keyboard way in: the first empty time after the last activity. */
+  function openNext() {
+    const day = dayBlocksOf(selectedDate);
+    const free = nextFree(day, Math.max(0, ...day.map((block) => block.end_minute)));
+    if (free === null) setNotice({ text: "Hari ini sudah penuh." });
+    else openDraft(selectedDate, free);
+  }
+
+  function adjustDraft(next: Draft, from = popup) {
+    setUndoSteps((steps) => [...steps.slice(-49), { before: [], ids: [], popup: from }]);
+    setPopup({ mode: "new", draft: next });
+  }
+
+  function resizeEditing(edge: "start" | "end", minute: number) {
+    if (!editing) return;
+    const day = dayBlocksOf(editing.activity_date);
+    const resized = new Map(resizeEdge(day, editing, edge, minute).map((block) => [block.client_id, block]));
+    commit(blocksRef.current.map((block) => resized.get(block.client_id) ?? block));
+  }
+
+  function moveDraftEdge(from: Draft, edge: "start" | "end", minute: number): Draft {
+    const end = draftEnd(from);
+    if (edge === "end") return { ...from, end: Math.max(from.start + SNAP, Math.min(from.to, minute)) };
+    // Without a chosen end the length still follows the category, so only the start moves.
+    if (from.end === null) return { ...from, start: Math.max(from.from, Math.min(from.to - SNAP, minute)) };
+    return { ...from, start: Math.max(from.from, Math.min(end - SNAP, minute)) };
+  }
+
+  function step(edge: "start" | "end", delta: number) {
+    if (editing) resizeEditing(edge, (edge === "start" ? editing.start_minute : editing.end_minute) + delta);
+    else if (draft) adjustDraft(moveDraftEdge(draft, edge, (edge === "start" ? draft.start : draftEnd(draft)) + delta));
+  }
+
+  function setLength(minutes: number | null) {
+    if (editing && minutes !== null) resizeEditing("end", editing.start_minute + minutes);
+    else if (draft) adjustDraft({ ...draft, end: minutes === null ? null : Math.min(draft.to, draft.start + minutes) });
+  }
+
+  function chooseCategory(id: string) {
+    const name = categoryMap.get(id)?.name ?? null;
+    if (editing) {
+      // A title that only repeats the category follows the category.
+      const follows = !editing.title || editing.title === categoryMap.get(editing.category_id)?.name;
+      const changed = { ...editing, category_id: id, title: follows ? name : editing.title };
+      commit(blocksRef.current.map((block) => (block.client_id === editing.client_id ? changed : block)));
+      return;
     }
-    at ??= others.length ? Math.max(...others.map((block) => block.end_minute)) : 480;
+    if (!draft) return;
     const block: CalendarBlock = {
       client_id: makeClientId(),
-      activity_date: date,
-      ...gapAt(others, Math.min(1425, at), now),
-      category_id: selectedCategory,
-      title: categoryMap.get(selectedCategory)?.name ?? null,
+      activity_date: draft.date,
+      start_minute: draft.start,
+      end_minute: draftEnd(draft, habits[id]?.minutes),
+      category_id: id,
+      title: name,
       note: null,
       source: "manual",
     };
@@ -600,9 +830,16 @@ export function TimelineEditor({
       setNotice({ text: TOO_MANY, error: true });
       return;
     }
-    mutateBlocks((current) => [...current, block]);
-    markDatesDirty(date);
-    setEditingId(block.client_id);
+    commit([...blocksRef.current, block]);
+    const day = dayBlocksOf(draft.date);
+    const free = nextFree(day, block.end_minute);
+    const room = free === null ? null : roomAt(day, free);
+    if (free === null || !room) {
+      setPopup(null);
+      setNotice({ text: "Hari ini lengkap, 24 jam", undoable: true });
+    } else {
+      setPopup({ mode: "new", draft: { date: draft.date, start: free, end: null, ...room } });
+    }
   }
 
   async function copyPreviousDay() {
@@ -621,16 +858,8 @@ export function TimelineEditor({
         client_id: makeClientId(),
         source: "manual",
       }));
-      mutateBlocks((current) => [...current, ...copies]);
-      markDatesDirty(target);
-      const ids = new Set(copies.map((block) => block.client_id));
-      setNotice({
-        text: `${copies.length} aktivitas disalin`,
-        undo: () => {
-          mutateBlocks((current) => current.filter((block) => !ids.has(block.client_id)));
-          markDatesDirty(target);
-        },
-      });
+      commit([...blocksRef.current, ...copies]);
+      setNotice({ text: `${copies.length} aktivitas disalin`, undoable: true });
     } catch {
       setNotice({ text: "Hari sebelumnya gagal dimuat.", error: true });
     } finally {
@@ -638,269 +867,205 @@ export function TimelineEditor({
     }
   }
 
-  function startCreate(event: ReactPointerEvent<HTMLDivElement>, date: string) {
-    if (event.pointerType === "touch" || event.button !== 0 || !selectedCategory || !timelineGridRef.current) return;
-    const minute = Math.min(1425, minutesFromPointer(event.clientY, timelineGridRef.current));
-    const block: CalendarBlock = {
-      client_id: makeClientId(),
-      activity_date: date,
-      start_minute: minute,
-      end_minute: Math.min(1440, minute + 60),
-      category_id: selectedCategory,
-      title: categoryMap.get(selectedCategory)?.name ?? null,
-      note: null,
-      source: "manual",
-    };
-    event.currentTarget.setPointerCapture(event.pointerId);
-    interactionRef.current = {
-      type: "create",
-      pointerId: event.pointerId,
-      blockId: block.client_id,
-      anchorMinute: minute,
-      original: block,
-      moved: false,
-    };
-    mutateBlocks((current) => [...current, block]);
+  function clearHold() {
+    if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = null;
   }
 
-  function startMove(event: ReactPointerEvent<HTMLDivElement>, block: CalendarBlock) {
-    if (event.button !== 0) return;
-    event.stopPropagation();
+  /** The activity under a pointer. Thin ones are hard to hit by finger, so close counts. */
+  function blockUnder(event: ReactPointerEvent<HTMLElement>, date: string, minute: number) {
+    // Browsers move a touch to the nearest button, which would make a thin gap impossible to tap.
+    const element = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-block]");
+    const hit = element ? blocksRef.current.find((block) => block.client_id === element.dataset.block) : undefined;
+    if (event.pointerType === "mouse" || (element && element.offsetHeight >= EASY_TAP_PX)) return hit;
+    const perPixel = 60 / hourRef.current;
+    const centre = (block: CalendarBlock) => Math.abs((block.start_minute + block.end_minute) / 2 - minute);
+    const near = dayBlocksOf(date)
+      .filter((block) => (block.end_minute - block.start_minute) / perPixel < EASY_TAP_PX
+        && minute > block.start_minute - TAP_MARGIN_PX * perPixel && minute < block.end_minute + TAP_MARGIN_PX * perPixel)
+      .sort((a, b) => centre(a) - centre(b))[0];
+    return hit ?? near;
+  }
 
-    if (event.pointerType === "touch" && isMobileInput && armedBlockId !== block.client_id) {
-      clearPendingMobileTouch();
-      if (armedBlockId) setArmedBlockId(null);
-      const pending: PendingMobileTouch = {
-        pointerId: event.pointerId,
-        blockId: block.client_id,
-        startClientX: event.clientX,
-        startClientY: event.clientY,
-        moved: false,
-        longPressed: false,
-      };
-      pendingMobileTouchRef.current = pending;
-      longPressTimerRef.current = window.setTimeout(() => {
-        const current = pendingMobileTouchRef.current;
-        if (!current || current.pointerId !== event.pointerId || current.moved) return;
-        current.longPressed = true;
-        setArmedBlockId(block.client_id);
-        setNotice({ text: "Geser blok untuk memindahkan. Ketuk area kosong untuk batal." });
-        if (typeof navigator !== "undefined" && "vibrate" in navigator) navigator.vibrate(15);
-      }, MOBILE_HOLD_MS);
-      return;
+  function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    const grid = timelineGridRef.current;
+    if (!grid || event.button !== 0 || loading || gestureRef.current) return;
+    if (event.target instanceof Element && event.target.closest("button")) return;
+    const date = dateFromPointer(event.clientX);
+    const minute = Math.max(0, Math.min(1439, minuteAt(event.clientY, grid)));
+    const touch = event.pointerType !== "mouse";
+    const base = { pointerId: event.pointerId, touch, date, startX: event.clientX, startY: event.clientY, y: event.clientY, moved: false };
+    const handle = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-edge]") : null;
+    grid.setPointerCapture(event.pointerId);
+
+    if (handle) {
+      const edge = handle.dataset.edge as "start" | "end";
+      if (handle.dataset.of === "draft" && draft) {
+        gestureRef.current = { ...base, kind: "draft-edge", edge, before: draft, popup };
+        requestAnimationFrame(glide);
+        return;
+      }
+      const target = blocksRef.current.find((block) => block.client_id === handle.dataset.of);
+      if (target) {
+        gestureRef.current = { ...base, kind: "edge", edge, id: target.client_id, day: dayBlocksOf(target.activity_date) };
+        requestAnimationFrame(glide);
+        return;
+      }
     }
 
-    event.currentTarget.setPointerCapture(event.pointerId);
-    interactionRef.current = {
-      type: "move",
-      pointerId: event.pointerId,
-      blockId: block.client_id,
-      original: { ...block },
-      startClientX: event.clientX,
-      startClientY: event.clientY,
-      moved: false,
-    };
-    setSelectedDate(block.activity_date);
+    const block = blockUnder(event, date, minute);
+    if (!block) {
+      gestureRef.current = { ...base, kind: "empty", anchor: Math.floor(minute / SNAP) * SNAP, room: roomAt(dayBlocksOf(date), minute) };
+      return;
+    }
+    const gesture: Gesture = { ...base, kind: "block", original: block, moving: false };
+    gestureRef.current = gesture;
+    if (touch && !zoomed && !scrolls) {
+      clearHold();
+      holdTimerRef.current = window.setTimeout(() => {
+        if (gestureRef.current !== gesture || gesture.moved) return;
+        gesture.moving = true;
+        setNotice({ text: "Geser untuk memindahkan" });
+        navigator.vibrate?.(15);
+      }, HOLD_MS);
+    }
   }
 
-  function startResize(
-    event: ReactPointerEvent<HTMLDivElement>,
-    block: CalendarBlock,
-    type: "resize-start" | "resize-end",
-  ) {
-    if (event.button !== 0) return;
-    if (event.pointerType === "touch" && isMobileInput && armedBlockId !== block.client_id) return;
-    event.stopPropagation();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    interactionRef.current = {
-      type,
-      pointerId: event.pointerId,
-      blockId: block.client_id,
-      original: { ...block },
-      moved: false,
-    };
-    setSelectedDate(block.activity_date);
+  function dragEdge() {
+    const gesture = gestureRef.current;
+    const grid = timelineGridRef.current;
+    if (!grid || !gesture) return;
+    const minute = snapMinute(minuteAt(gesture.y, grid));
+    if (gesture.kind === "draft-edge") {
+      const from = { ...gesture.before, end: draftEnd(gesture.before) };
+      setPopup({ mode: "new", draft: moveDraftEdge(from, gesture.edge, minute) });
+    } else if (gesture.kind === "edge") {
+      const target = gesture.day.find((block) => block.client_id === gesture.id);
+      if (!target) return;
+      const resized = new Map(resizeEdge(gesture.day, target, gesture.edge, minute).map((block) => [block.client_id, block]));
+      mutateBlocks((current) => current.map((block) => resized.get(block.client_id) ?? block));
+    }
+  }
+
+  /** Near an edge of the visible part the calendar keeps moving, so a long activity takes one drag. */
+  function glide() {
+    const gesture = gestureRef.current;
+    const scroller = scrollRef.current;
+    if (!scroller || (gesture?.kind !== "edge" && gesture?.kind !== "draft-edge")) return;
+    if (gesture.moved && (zoomed || scrolls)) {
+      const box = scroller.getBoundingClientRect();
+      const top = box.top + (weekHeaderRef.current?.offsetHeight ?? 0);
+      const bottom = compact && popupRef.current ? Math.min(box.bottom, popupRef.current.getBoundingClientRect().top) : box.bottom;
+      const margin = Math.min(28, (bottom - top) * 0.1);
+      const before = scroller.scrollTop;
+      if (gesture.y < top + margin && gesture.y < gesture.startY) scroller.scrollTop -= 3.5;
+      else if (gesture.y > bottom - margin && gesture.y > gesture.startY) scroller.scrollTop += 3.5;
+      if (scroller.scrollTop !== before) dragEdge();
+    }
+    requestAnimationFrame(glide);
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    const pendingTouch = pendingMobileTouchRef.current;
-    if (!interactionRef.current && pendingTouch && event.pointerId === pendingTouch.pointerId) {
-      const distance = Math.hypot(
-        event.clientX - pendingTouch.startClientX,
-        event.clientY - pendingTouch.startClientY,
-      );
-      if (distance > MOBILE_SCROLL_THRESHOLD) {
-        pendingTouch.moved = true;
-        clearLongPressTimer();
-      }
-      return;
-    }
-
-    const interaction = interactionRef.current;
+    const gesture = gestureRef.current;
     const grid = timelineGridRef.current;
-    if (!interaction || !grid || event.pointerId !== interaction.pointerId) return;
-    if (event.pointerType === "touch") event.preventDefault();
+    if (!gesture || !grid || event.pointerId !== gesture.pointerId) return;
+    gesture.y = event.clientY;
+    const deltaY = event.clientY - gesture.startY;
+    if (!gesture.moved && Math.hypot(event.clientX - gesture.startX, deltaY) <= (gesture.touch ? DRAG_THRESHOLD : 4)) return;
+    gesture.moved = true;
 
-    if (interaction.type === "create") {
-      const pointerMinute = minutesFromPointer(event.clientY, grid);
-      interaction.moved = Math.abs(pointerMinute - interaction.anchorMinute) >= SNAP;
-      if (!interaction.moved) return;
-
-      const start = pointerMinute < interaction.anchorMinute ? pointerMinute : interaction.anchorMinute;
-      const end = pointerMinute < interaction.anchorMinute
-        ? interaction.anchorMinute
-        : Math.max(interaction.anchorMinute + MIN_DURATION, pointerMinute);
-
-      updateBlock(interaction.blockId, (block) => ({
-        ...block,
-        start_minute: Math.max(0, Math.min(1425, start)),
-        end_minute: Math.max(MIN_DURATION, Math.min(1440, end)),
-      }));
-      return;
+    if (gesture.kind === "edge" || gesture.kind === "draft-edge") {
+      dragEdge();
+    } else if (gesture.kind === "empty") {
+      // Zoomed in, a finger on empty space scrolls instead.
+      if (!gesture.room || (gesture.touch && (zoomed || scrolls))) return;
+      const minute = minuteAt(event.clientY, grid);
+      setSweep({
+        date: gesture.date,
+        start: Math.max(gesture.room.from, Math.min(gesture.anchor, Math.floor(minute / SNAP) * SNAP)),
+        end: Math.min(gesture.room.to, Math.max(gesture.anchor + SNAP, Math.ceil(minute / SNAP) * SNAP)),
+      });
+    } else {
+      if (gesture.touch && !gesture.moving) return clearHold();
+      gesture.moving = true;
+      const { original } = gesture;
+      const duration = original.end_minute - original.start_minute;
+      const start = clampBlockStart(original.start_minute + snapDelta(deltaY / hourRef.current * 60), duration);
+      const date = dateFromPointer(event.clientX);
+      updateBlock(original.client_id, (block) => ({ ...block, activity_date: date, start_minute: start, end_minute: start + duration }));
     }
-
-    if (interaction.type === "move") {
-      const duration = interaction.original.end_minute - interaction.original.start_minute;
-      const deltaMinute = snapDelta((event.clientY - interaction.startClientY) / MINUTE_PX);
-      const nextStart = clampBlockStart(interaction.original.start_minute + deltaMinute, duration);
-      const nextDate = dateFromPointer(event.clientX);
-      interaction.moved =
-        interaction.moved ||
-        Math.abs(event.clientX - interaction.startClientX) > 4 ||
-        Math.abs(event.clientY - interaction.startClientY) > 4;
-      updateBlock(interaction.blockId, (block) => ({
-        ...block,
-        activity_date: nextDate,
-        start_minute: nextStart,
-        end_minute: nextStart + duration,
-      }));
-      return;
-    }
-
-    const pointerMinute = minutesFromPointer(event.clientY, grid);
-    interaction.moved = true;
-    updateBlock(interaction.blockId, (block) => {
-      if (interaction.type === "resize-start") {
-        return {
-          ...block,
-          start_minute: Math.max(0, Math.min(block.end_minute - MIN_DURATION, pointerMinute)),
-        };
-      }
-      return {
-        ...block,
-        end_minute: Math.min(1440, Math.max(block.start_minute + MIN_DURATION, pointerMinute)),
-      };
-    });
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    const pendingTouch = pendingMobileTouchRef.current;
-    if (!interactionRef.current && pendingTouch && event.pointerId === pendingTouch.pointerId) {
-      clearLongPressTimer();
-      pendingMobileTouchRef.current = null;
-      if (!pendingTouch.moved && !pendingTouch.longPressed) {
-        const block = blocksRef.current.find((item) => item.client_id === pendingTouch.blockId);
-        if (block) setEditingId(block.client_id);
+    const gesture = gestureRef.current;
+    const grid = timelineGridRef.current;
+    if (!gesture || !grid || event.pointerId !== gesture.pointerId) return;
+    clearHold();
+    const before = settledBlocks();
+    gestureRef.current = null;
+
+    if (gesture.kind === "edge") {
+      commit(blocksRef.current, before);
+      setRevision((value) => value + 1);
+    } else if (gesture.kind === "draft-edge") {
+      if (gesture.moved && draft) adjustDraft(draft, gesture.popup);
+      setRevision((value) => value + 1);
+    } else if (gesture.kind === "empty") {
+      setSweep(null);
+      if (sweep && gesture.room) {
+        setNotice(null);
+        setSelectedDate(sweep.date);
+        setPopup({ mode: "new", draft: { ...gesture.room, ...sweep } });
+      } else if (!gesture.moved) {
+        const minute = minuteAt(gesture.startY, grid);
+        const inDraft = subject && draft && subject.date === gesture.date && minute >= subject.start && minute < subject.end;
+        if (!inDraft) openDraft(gesture.date, Math.max(0, Math.min(1439, minute)));
       }
-      return;
-    }
-
-    const interaction = interactionRef.current;
-    if (!interaction || event.pointerId !== interaction.pointerId) return;
-    interactionRef.current = null;
-    if (event.pointerType === "touch") setArmedBlockId(null);
-
-    let current = blocksRef.current.find((block) => block.client_id === interaction.blockId);
-    if (!current) return;
-
-    if (interaction.type === "create" && !interaction.moved && timelineGridRef.current) {
-      const { top } = timelineGridRef.current.getBoundingClientRect();
-      const minute = Math.max(0, Math.min(1425, Math.floor((event.clientY - top) / MINUTE_PX / SNAP) * SNAP));
-      const date = current.activity_date;
-      current = { ...current, ...gapAt(dayBlocksOf(date, current.client_id), minute, nowOn(date)) };
-      const filled = current;
-      updateBlock(filled.client_id, () => filled);
-    }
-
-    if (!canPlace(current, blocksRef.current)) {
-      if (interaction.type === "create") {
-        mutateBlocks((items) => items.filter((block) => block.client_id !== interaction.blockId));
-      } else {
-        mutateBlocks((items) =>
-          items.map((block) => (block.client_id === interaction.blockId ? interaction.original : block)),
-        );
-      }
-      setNotice({ text: TOO_MANY, error: true });
-      return;
-    }
-
-    if (interaction.type === "create") {
-      markDatesDirty(current.activity_date);
-      setSelectedDate(current.activity_date);
-      setEditingId(current.client_id);
-      return;
-    }
-
-    if (interaction.type === "move") {
-      if (!interaction.moved) {
-        setEditingId(current.client_id);
+    } else if (!gesture.moving) {
+      if (!gesture.moved) openBlock(gesture.original);
+    } else {
+      setNotice(null);
+      const current = blocksRef.current.find((block) => block.client_id === gesture.original.client_id);
+      if (!current) return;
+      if (!canPlace(current, blocksRef.current)) {
+        replaceBlocks(before);
+        setNotice({ text: TOO_MANY, error: true });
         return;
       }
-      markDatesDirty(interaction.original.activity_date, current.activity_date);
+      commit(blocksRef.current, before);
       setSelectedDate(current.activity_date);
-      return;
+      setRevision((value) => value + 1);
     }
-
-    markDatesDirty(interaction.original.activity_date, current.activity_date);
   }
 
   function handlePointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
-    const pendingTouch = pendingMobileTouchRef.current;
-    if (pendingTouch && pendingTouch.pointerId === event.pointerId) {
-      clearPendingMobileTouch();
-      return;
-    }
-
-    const interaction = interactionRef.current;
-    if (!interaction || interaction.pointerId !== event.pointerId) return;
-    interactionRef.current = null;
-    if (interaction.type === "create") {
-      mutateBlocks((items) => items.filter((block) => block.client_id !== interaction.blockId));
-    } else {
-      mutateBlocks((items) =>
-        items.map((block) => (block.client_id === interaction.blockId ? interaction.original : block)),
-      );
-    }
-    setArmedBlockId(null);
-  }
-
-  function handleMobileDayTap(event: ReactMouseEvent<HTMLDivElement>, date: string) {
-    if (!isMobileInput || event.target !== event.currentTarget) return;
-    if (armedBlockId) {
-      setArmedBlockId(null);
-      setNotice(null);
-      return;
-    }
-    if (!timelineGridRef.current) return;
-    const { top } = timelineGridRef.current.getBoundingClientRect();
-    const minute = Math.max(0, Math.min(1425, Math.floor((event.clientY - top) / MINUTE_PX / SNAP) * SNAP));
-    addBlockAt(date, minute);
+    const gesture = gestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    clearHold();
+    const before = settledBlocks();
+    gestureRef.current = null;
+    setSweep(null);
+    if (gesture.kind === "draft-edge") setPopup(gesture.popup);
+    else replaceBlocks(before);
   }
 
   function applyEdit(next: TimeBlock) {
-    const original = blocksRef.current.find((block) => block.client_id === editingId);
-    if (!original) return null;
-    const candidate: CalendarBlock = { ...original, ...next };
+    if (!editing) return null;
+    const candidate: CalendarBlock = { ...editing, ...next };
     if (!canPlace(candidate, blocksRef.current)) return TOO_MANY;
-    updateBlock(candidate.client_id, () => candidate);
-    markDatesDirty(original.activity_date, candidate.activity_date);
+    const timed = candidate.start_minute !== editing.start_minute || candidate.end_minute !== editing.end_minute || candidate.activity_date !== editing.activity_date;
+    commit(
+      blocksRef.current.map((block) => (block.client_id === candidate.client_id ? candidate : block)),
+      undefined,
+      timed ? undefined : `text:${candidate.client_id}`,
+    );
     return null;
   }
 
   /** An activity past midnight is stored as two blocks, one per day. */
   function continueTomorrow(next: TimeBlock, endMinute: number) {
-    if (!editingBlock) return null;
-    const tonight: CalendarBlock = { ...editingBlock, ...next, end_minute: 1440 };
+    if (!editing) return null;
+    const tonight: CalendarBlock = { ...editing, ...next, end_minute: 1440 };
     const tomorrow: CalendarBlock = {
       ...tonight,
       id: undefined,
@@ -910,47 +1075,53 @@ export function TimelineEditor({
       end_minute: endMinute,
     };
     if (!canPlace(tonight, blocksRef.current) || !canPlace(tomorrow, blocksRef.current)) return TOO_MANY;
-    mutateBlocks((items) => [...items.map((block) => (block.client_id === tonight.client_id ? tonight : block)), tomorrow]);
-    markDatesDirty(editingBlock.activity_date, tonight.activity_date, tomorrow.activity_date);
-    closeEditor();
+    commit([...blocksRef.current.map((block) => (block.client_id === tonight.client_id ? tonight : block)), tomorrow]);
+    closePopup();
+    setNotice({ text: `Lanjut sampai ${minuteLabel(endMinute)} besok`, undoable: true });
     return null;
   }
 
-  function deleteEditingBlock() {
-    if (!editingBlock) return;
-    const removed = editingBlock;
-    mutateBlocks((items) => items.filter((block) => block.client_id !== removed.client_id));
-    markDatesDirty(removed.activity_date);
-    setEditingId(null);
-    setNotice({
-      text: "Aktivitas dihapus",
-      undo: () => {
-        if (!canPlace(removed, blocksRef.current)) {
-          setNotice({ text: TOO_MANY, error: true });
-          return;
-        }
-        mutateBlocks((items) => [...items, removed]);
-        markDatesDirty(removed.activity_date);
-      },
-    });
+  function deleteEditing() {
+    if (!editing) return;
+    commit(blocksRef.current.filter((block) => block.client_id !== editing.client_id));
+    closePopup();
+    setNotice({ text: `${editing.title || "Aktivitas"} dihapus`, undoable: true });
   }
 
-  function duplicateEditingBlock() {
-    if (!editingBlock) return null;
-    const duration = editingBlock.end_minute - editingBlock.start_minute;
-    const start = clampBlockStart(editingBlock.end_minute, duration);
+  function splitEditing() {
+    if (!editing) return;
+    const middle = editing.start_minute + Math.round((editing.end_minute - editing.start_minute) / 2 / SNAP) * SNAP;
+    const second: CalendarBlock = { ...editing, id: undefined, client_id: makeClientId(), start_minute: middle };
+    commit([...blocksRef.current.map((block) => (block.client_id === editing.client_id ? { ...block, end_minute: middle } : block)), second]);
+    setPopup({ mode: "edit", id: second.client_id });
+  }
+
+  function duplicateEditing() {
+    if (!editing) return null;
+    const duration = editing.end_minute - editing.start_minute;
+    const start = clampBlockStart(editing.end_minute, duration);
     const copy: CalendarBlock = {
-      ...editingBlock,
+      ...editing,
       id: undefined,
       client_id: makeClientId(),
       start_minute: start,
       end_minute: start + duration,
     };
     if (!canPlace(copy, blocksRef.current)) return "Tidak ada ruang setelah aktivitas ini.";
-    mutateBlocks((items) => [...items, copy]);
-    markDatesDirty(copy.activity_date);
-    setEditingId(copy.client_id);
+    commit([...blocksRef.current, copy]);
+    setPopup({ mode: "edit", id: copy.client_id });
     return null;
+  }
+
+  /** A second activity at the same time, such as listening while travelling. */
+  function addAlongside() {
+    if (!editing) return;
+    const { activity_date: date, start_minute: start, end_minute: end } = editing;
+    if (dayBlocksOf(date, editing.client_id).some((block) => block.start_minute < end && block.end_minute > start)) {
+      setNotice({ text: TOO_MANY, error: true });
+      return;
+    }
+    setPopup({ mode: "new", draft: { date, start, end, from: start, to: end } });
   }
 
   const headerYear = selectedDate.slice(0, 4) === todayKey.slice(0, 4) ? undefined : "numeric";
@@ -958,14 +1129,20 @@ export function TimelineEditor({
     viewMode === "week"
       ? `${shortDate(rangeStart, rangeStart.slice(0, 7) === rangeEnd.slice(0, 7) ? { month: undefined } : {})} – ${shortDate(rangeEnd, { year: headerYear })}`
       : shortDate(selectedDate, { weekday: "short", year: headerYear });
-  const dayIsEmpty = !loading && !blocks.some((block) => block.activity_date === selectedDate);
+  const dayIsEmpty = !loading && !open && !sweep && !blocks.some((block) => block.activity_date === selectedDate);
   const navButton = "grid size-11 shrink-0 place-items-center rounded-lg border border-border hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:size-9";
-  const chip = "inline-flex min-h-11 shrink-0 items-center gap-2 rounded-full border px-3.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:min-h-8 sm:px-3";
+  const gutter = `${compact ? 48 : 64}px`;
+  const docked = open && !compact && viewMode === "day";
+  const popupPlace = compact
+    ? "fixed inset-x-0 bottom-0 z-50 flex max-h-[72svh] rounded-t-2xl shadow-[0_-10px_34px_rgb(0_0_0/0.2)] pb-[max(0.75rem,env(safe-area-inset-bottom))] sheet-in"
+    : docked
+      ? "absolute right-2 top-2 z-50 flex max-h-[calc(100%-1rem)] w-[340px] rounded-2xl shadow-sm"
+      : "fixed z-50 flex max-h-[calc(100svh-1rem)] w-[340px] rounded-2xl shadow-2xl";
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col overflow-hidden" onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerCancel}>
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
       <h1 className="sr-only">Timeline</h1>
-      <div className="shrink-0 border-b border-border bg-card px-3 py-2 sm:p-4">
+      <div className="shrink-0 border-b border-border bg-card px-2 py-1.5 sm:px-4 sm:py-3">
         <div className="flex flex-wrap items-center gap-1 sm:gap-2">
           <button type="button" onClick={() => void shiftVisible(-1)} disabled={loading} className={navButton} aria-label={viewMode === "week" ? "Minggu sebelumnya" : "Hari sebelumnya"}><ChevronLeft className="size-4" /></button>
           <div className="relative rounded-lg focus-within:outline-2 focus-within:outline-primary hover:bg-muted">
@@ -991,195 +1168,181 @@ export function TimelineEditor({
                 <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300"><Check className="size-4" aria-hidden="true" /><span className="sr-only sm:not-sr-only">Tersimpan</span></span>
               )}
             </span>
-            <div role="group" aria-label="Tampilan" className="inline-flex rounded-lg border border-border bg-muted/50 p-0.5 sm:p-1">
+            {selectedDate !== todayKey ? <button type="button" onClick={() => void goToDate(todayKey)} disabled={loading} className="min-h-11 rounded-lg px-2 text-xs font-semibold text-emerald-700 hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 dark:text-emerald-300 sm:min-h-9">Hari ini</button> : null}
+            <button type="button" onClick={openNext} disabled={loading} className="sr-only items-center gap-1.5 rounded-lg border border-border px-3 text-xs font-semibold hover:bg-muted focus-visible:not-sr-only focus-visible:inline-flex focus-visible:min-h-11 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:not-sr-only sm:inline-flex sm:min-h-9 sm:px-3"><Plus className="size-4" aria-hidden="true" /> Isi</button>
+            <button type="button" onClick={() => setView(viewMode === "week" ? "day" : "week")} aria-label={viewMode === "week" ? "Tampilan hari" : "Tampilan minggu"} className="grid size-11 place-items-center rounded-lg border border-border hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary sm:hidden">{viewMode === "week" ? <Clock3 className="size-4" aria-hidden="true" /> : <CalendarDays className="size-4" aria-hidden="true" />}</button>
+            <div role="group" aria-label="Tampilan" className="hidden rounded-lg border border-border bg-muted/50 p-1 sm:inline-flex">
               {([["week", "Minggu", CalendarDays], ["day", "Hari", Clock3]] as const).map(([mode, label, Icon]) => (
-                <button key={mode} type="button" aria-label={label} aria-pressed={viewMode === mode} onClick={() => setView(mode)} className={`inline-flex min-h-10 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-primary sm:min-h-7 ${viewMode === mode ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}><Icon className="size-4 sm:size-3.5" aria-hidden="true" /><span className="hidden sm:inline">{label}</span></button>
+                <button key={mode} type="button" aria-label={label} aria-pressed={viewMode === mode} onClick={() => setView(mode)} className={`inline-flex min-h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-primary ${viewMode === mode ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}><Icon className="size-3.5" aria-hidden="true" />{label}</button>
               ))}
             </div>
           </div>
         </div>
 
-        <div className="mt-2 flex gap-2 overflow-x-auto pb-1 [scrollbar-width:none] sm:mt-3">
-          {selectedDate !== todayKey ? <button type="button" onClick={() => void goToDate(todayKey)} disabled={loading} className={`${chip} border-border font-semibold hover:bg-muted`}>Hari ini</button> : null}
-          {dayIsEmpty ? <button type="button" onClick={() => void copyPreviousDay()} className={`${chip} border-primary hover:bg-muted`}><Copy className="size-3.5" aria-hidden="true" /> Salin kemarin</button> : null}
-          <button type="button" onClick={() => addBlockAt()} className={`${chip} border-dashed border-muted-foreground/60 hover:bg-muted`}><Plus className="size-3.5" aria-hidden="true" /> Blok baru</button>
-          {activeCategories.map((category) => (
-            <button
-              type="button"
-              key={category.id}
-              aria-pressed={selectedCategory === category.id}
-              onClick={() => setSelectedCategory(category.id)}
-              className={`${chip} ${selectedCategory === category.id ? "border-foreground bg-foreground text-background" : "border-border hover:bg-muted"}`}
-            >
-              <span className="size-2 rounded-full" style={{ backgroundColor: category.color }} />
-              {category.name}
-            </button>
-          ))}
-        </div>
       </div>
 
-      <div aria-live="polite" className="pointer-events-none absolute inset-x-3 bottom-3 z-[70] flex justify-center">
+      <div aria-live="polite" className={`pointer-events-none absolute inset-x-3 z-[70] flex justify-center ${zoomed ? "top-16" : "bottom-3"}`}>
         {notice ? (
           <div className={`pointer-events-auto flex min-h-11 items-center gap-3 rounded-lg border bg-card px-3.5 text-sm shadow-lg ${notice.error ? "border-rose-500/40 text-rose-700 dark:text-rose-300" : "border-border"}`}>
             {notice.text}
-            {notice.undo ? <button type="button" onClick={() => { setNotice(null); notice.undo?.(); }} className="inline-flex min-h-11 items-center gap-1.5 font-semibold text-emerald-700 focus-visible:outline-2 focus-visible:outline-primary dark:text-emerald-300"><Undo2 className="size-4" aria-hidden="true" /> Urungkan</button> : null}
+            {notice.undoable && undoSteps.length ? <button type="button" onClick={undo} className="inline-flex min-h-11 items-center gap-1.5 font-semibold text-emerald-700 focus-visible:outline-2 focus-visible:outline-primary dark:text-emerald-300"><Undo2 className="size-4" aria-hidden="true" /> Urungkan</button> : null}
           </div>
         ) : null}
       </div>
 
-      <section className="min-h-0 flex-1 overflow-hidden border-x border-b border-border bg-card">
-        <div
-          ref={scrollRef}
-          className="h-full overflow-auto overscroll-contain"
-          style={{ WebkitOverflowScrolling: "touch", touchAction: "pan-x pan-y" }}
-        >
+      <section className={`relative min-h-0 flex-1 overflow-hidden border-x border-b border-border bg-card ${docked ? "pr-[356px]" : ""}`}>
+        <div ref={scrollRef} className="h-full overflow-auto overscroll-contain" style={{ WebkitOverflowScrolling: "touch" }}>
           <div className={viewMode === "week" ? "min-w-[980px]" : "min-w-0"}>
-            <div
-              className="sticky top-0 z-40 grid border-b border-border bg-card/95 backdrop-blur"
-              style={{ gridTemplateColumns: `64px repeat(${visibleDates.length}, minmax(0, 1fr))` }}
-            >
-              <div className="border-r border-border px-2 py-3 text-center font-mono text-[10px] text-muted-foreground">{timeZoneLabel(timezone)}</div>
-              {visibleDates.map((date) => {
-                const active = date === selectedDate;
-                const today = date === todayKey;
-                return (
-                  <button
-                    type="button"
-                    key={date}
-                    onClick={() => setSelectedDate(date)}
-                    className={`border-r border-border px-2 py-2 text-center transition-colors last:border-r-0 ${active ? "bg-primary/5" : "hover:bg-muted/60"}`}
-                  >
-                    <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                      {shortDate(date, { weekday: "short", day: undefined, month: undefined })}
-                    </div>
-                    <div className={`mx-auto mt-1 grid size-9 place-items-center rounded-full text-lg font-medium ${today ? "bg-primary text-primary-foreground" : ""}`}>
-                      {Number(date.slice(-2))}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            {viewMode === "week" ? (
+              <div
+                ref={weekHeaderRef}
+                className="sticky top-0 z-40 grid border-b border-border bg-card/95 backdrop-blur"
+                style={{ gridTemplateColumns: `${gutter} repeat(7, minmax(0, 1fr))` }}
+              >
+                <div className="border-r border-border px-2 py-3 text-center font-mono text-[10px] text-muted-foreground">{timeZoneLabel(timezone)}</div>
+                {visibleDates.map((date) => {
+                  const active = date === selectedDate;
+                  const today = date === todayKey;
+                  return (
+                    <button
+                      type="button"
+                      key={date}
+                      onClick={() => setSelectedDate(date)}
+                      className={`border-r border-border px-2 py-1.5 text-center transition-colors last:border-r-0 ${active ? "bg-primary/5" : "hover:bg-muted/60"}`}
+                    >
+                      <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+                        {shortDate(date, { weekday: "short", day: undefined, month: undefined })}
+                      </div>
+                      <div className={`mx-auto mt-0.5 grid size-8 place-items-center rounded-full text-base font-medium ${today ? "bg-primary text-primary-foreground" : ""}`}>
+                        {Number(date.slice(-2))}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
 
-            <div className="grid" style={{ gridTemplateColumns: "64px minmax(0, 1fr)" }}>
-              <div className="relative border-r border-border bg-card" style={{ height: DAY_HEIGHT }}>
-                {Array.from({ length: 24 }, (_, hour) => (
+            <div ref={contentRef} className="grid" style={{ paddingTop: PAD, gridTemplateColumns: `${gutter} minmax(0, 1fr)` }}>
+              <div className="relative border-r border-border" style={{ height: at(1440) }}>
+                {Array.from({ length: 25 }, (_, index) => index).filter((index) => hour >= 24 || index % 2 === 0).map((index) => (
                   <div
-                    key={hour}
-                    className="absolute right-2 -translate-y-1/2 font-mono text-[10px] tabular-nums text-muted-foreground"
-                    style={{ top: hour * HOUR_HEIGHT }}
+                    key={index}
+                    className="absolute right-2 -translate-y-1/2 font-mono text-[11px] leading-none tabular-nums text-muted-foreground"
+                    style={{ top: at(index * 60) }}
                   >
-                    {minuteLabel(hour * 60)}
+                    {minuteLabel(index * 60)}
                   </div>
                 ))}
               </div>
 
               <div
                 ref={timelineGridRef}
-                className="relative grid bg-card"
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerCancel}
+                className="relative grid cursor-pointer select-none [-webkit-touch-callout:none]"
                 style={{
-                  height: DAY_HEIGHT,
+                  height: at(1440),
                   gridTemplateColumns: `repeat(${visibleDates.length}, minmax(0, 1fr))`,
+                  touchAction: zoomed || scrolls ? "pan-x pan-y" : viewMode === "week" ? "pan-x" : "none",
                 }}
               >
-                {Array.from({ length: 25 }, (_, hour) => (
+                {Array.from({ length: 25 }, (_, index) => (
                   <div
-                    key={hour}
-                    className="pointer-events-none absolute inset-x-0 border-t border-border/80"
-                    style={{ top: hour * HOUR_HEIGHT }}
-                  />
-                ))}
-                {Array.from({ length: 96 }, (_, slot) => (
-                  <div
-                    key={`minor-${slot}`}
-                    className={`pointer-events-none absolute inset-x-0 border-t ${slot % 4 === 0 ? "border-transparent" : "border-border/20"}`}
-                    style={{ top: slot * SNAP * MINUTE_PX }}
+                    key={index}
+                    className={`pointer-events-none absolute inset-x-0 border-t ${hour < 24 && index % 2 ? "border-border/40" : "border-border/80"}`}
+                    style={{ top: at(index * 60) }}
                   />
                 ))}
 
                 {visibleDates.map((date) => {
                   const dayBlocks = visibleBlocks.filter((block) => block.activity_date === date);
                   const layout = dayLayout(dayBlocks);
+                  const ghost = sweep?.date === date ? sweep : draft && subject?.date === date ? subject : null;
                   return (
                     <div
                       key={date}
                       data-day={date}
-                      onPointerDown={(event) => startCreate(event, date)}
-                      onClick={(event) => handleMobileDayTap(event, date)}
-                      className={`relative border-r border-border/80 last:border-r-0 ${selectedDate === date ? "bg-primary/[0.015]" : ""}`}
-                      style={{ height: DAY_HEIGHT, touchAction: isMobileInput ? "pan-x pan-y" : "auto" }}
+                      className={`relative border-r border-border/80 last:border-r-0 ${viewMode === "week" && selectedDate === date ? "bg-primary/[0.03]" : ""}`}
                     >
                       {date === todayKey ? (
-                        <div
-                          className="pointer-events-none absolute inset-x-0 z-30 flex items-center"
-                          style={{ top: currentMinute * MINUTE_PX }}
-                        >
-                          <span className="-ml-1 size-2.5 rounded-full bg-rose-500" />
-                          <span className="h-px flex-1 bg-rose-500" />
+                        <div className="pointer-events-none absolute inset-x-0 z-30 flex items-center" style={{ top: at(currentMinute) }}>
+                          <span className="-ml-1 size-2.5 -translate-y-1/2 rounded-full bg-rose-500" />
+                          <span className="h-px flex-1 -translate-y-1/2 bg-rose-500" />
                         </div>
                       ) : null}
+
+                      {date === selectedDate && dayIsEmpty ? (
+                        <div className="pointer-events-none absolute inset-x-1 top-1/2 z-20 flex -translate-y-1/2 flex-col items-center gap-2 text-center">
+                          <span className="rounded bg-card px-2 text-sm text-muted-foreground">Ketuk untuk mengisi</span>
+                          <button type="button" onClick={() => void copyPreviousDay()} className="pointer-events-auto inline-flex min-h-11 max-w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-semibold hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary"><Copy className="size-3.5 shrink-0" aria-hidden="true" /> Salin kemarin</button>
+                        </div>
+                      ) : null}
+
+                      {gapsBetween(dayBlocks).map(({ from, to }) => (
+                        <div key={`gap-${from}`} className="pointer-events-none absolute inset-x-[3px] grid place-items-center overflow-hidden rounded-md border border-dashed border-muted-foreground/50 text-[11px] leading-none text-muted-foreground" style={{ top: at(from, 1), height: at(to - from, -2) }}>
+                          {(to - from) / 60 * hour >= 16 && !(ghost && ghost.start < to && ghost.end > from) ? `Kosong ${formatDuration(to - from)}` : null}
+                        </div>
+                      ))}
 
                       {dayBlocks.map((block) => {
                         const category = categoryMap.get(block.category_id);
                         const position = layout.get(block.client_id) ?? { lane: 0, split: false };
-                        const height = Math.max(18, (block.end_minute - block.start_minute) * MINUTE_PX - 2);
-                        const left = position.split ? `calc(${position.lane * 50}% + 3px)` : "3px";
-                        const width = position.split ? "calc(50% - 6px)" : "calc(100% - 6px)";
+                        const height = (block.end_minute - block.start_minute) / 60 * hour - 2;
                         const color = category?.color ?? "#64748b";
-                        const foreground = textColor(color);
-                        const armed = armedBlockId === block.client_id;
+                        const name = block.title || category?.name || "Aktivitas";
+                        const time = `${minuteLabel(block.start_minute)}–${minuteLabel(block.end_minute)}`;
+                        const selected = editing?.client_id === block.client_id;
+                        const stacked = viewMode === "week" && height >= 34;
+                        const text = height < 8.5 ? "text-[0px]" : height < 13 ? "text-[10px] leading-none" : height < 20 ? "text-[11px] leading-[12px]" : "text-xs leading-4 py-0.5";
                         return (
                           <div
                             key={block.client_id}
-                            onPointerDown={(event) => startMove(event, block)}
-                            onClick={(event) => event.stopPropagation()}
-                            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setEditingId(block.client_id); } }}
+                            data-block={block.client_id}
+                            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openBlock(block); } }}
                             role="button"
                             tabIndex={0}
-                            className={`group absolute overflow-hidden focus-visible:z-30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground rounded-md border border-black/10 px-2 py-1 shadow-sm transition-[box-shadow,transform] hover:z-30 hover:shadow-md dark:border-white/10 ${armed ? "z-40 ring-2 ring-white/90 ring-offset-2 ring-offset-background" : "z-20"}`}
+                            aria-label={`${name}, ${time}`}
+                            className={`group absolute overflow-hidden rounded-md border border-black/10 px-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground dark:border-white/10 ${selected ? "z-30 outline-2 outline-offset-2 outline-foreground" : "z-10"} ${text}`}
                             style={{
-                              top: block.start_minute * MINUTE_PX + 1,
-                              height,
-                              left,
-                              width,
+                              top: at(block.start_minute, 1),
+                              height: at(block.end_minute - block.start_minute, -2),
+                              left: position.split ? `calc(${position.lane * 50}% + 3px)` : "3px",
+                              width: position.split ? "calc(50% - 6px)" : "calc(100% - 6px)",
                               backgroundColor: color,
-                              color: foreground,
-                              touchAction: isMobileInput ? (armed ? "none" : "pan-x pan-y") : "none",
-                              cursor: armed ? "grabbing" : "grab",
+                              color: textColor(color),
+                              ...(height < 13 ? { lineHeight: `${height - 2}px` } : {}),
                             }}
-                            title={`${block.title || category?.name || "Aktivitas"} · ${minuteLabel(block.start_minute)}–${minuteLabel(block.end_minute)}`}
+                            title={`${name} · ${time}`}
                           >
-                            {armed ? (
-                              <div className="pointer-events-none absolute right-1 top-1 rounded bg-black/25 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-white">
-                                move
-                              </div>
-                            ) : null}
-                            <div
-                              onPointerDown={(event) => startResize(event, block, "resize-start")}
-                              className={`absolute inset-x-1 top-0 h-2.5 cursor-ns-resize rounded-full transition-opacity sm:h-1.5 ${armed ? "opacity-80" : "opacity-0 group-hover:opacity-80"}`}
-                              style={{ backgroundColor: foreground }}
-                            />
-                            <div className="truncate text-[11px] font-semibold leading-4 sm:text-xs">
-                              {block.title || category?.name || "Aktivitas"}
-                            </div>
-                            {height >= 34 ? (
-                              <div className="truncate text-[10px] leading-3 opacity-90">
-                                {minuteLabel(block.start_minute)} – {minuteLabel(block.end_minute)}
-                              </div>
-                            ) : null}
-                            {height >= 54 ? (
-                              <div className="mt-0.5 truncate text-[10px] leading-3 opacity-80">{category?.name}</div>
-                            ) : null}
-                            {height >= 74 && block.note ? (
-                              <div className="mt-1 line-clamp-2 text-[10px] leading-3 opacity-75">{block.note}</div>
-                            ) : null}
-                            <div
-                              onPointerDown={(event) => startResize(event, block, "resize-end")}
-                              className={`absolute inset-x-1 bottom-0 h-2.5 cursor-ns-resize rounded-full transition-opacity sm:h-1.5 ${armed ? "opacity-80" : "opacity-0 group-hover:opacity-80"}`}
-                              style={{ backgroundColor: foreground }}
-                            />
+                            <div className="truncate"><span className="font-semibold">{name}</span>{stacked ? null : <span className="ml-1.5 tabular-nums opacity-90">{time}</span>}</div>
+                            {stacked ? <div className="truncate text-[11px] leading-3 tabular-nums opacity-90">{time}</div> : null}
+                            {height >= 74 && block.note ? <div className="mt-1 line-clamp-2 text-[11px] leading-3 opacity-80">{block.note}</div> : null}
+                            {!compact && height >= 20 ? (["start", "end"] as const).map((edge) => (
+                              <div key={edge} data-edge={edge} data-of={block.client_id} className={`absolute inset-x-1 h-1.5 cursor-ns-resize rounded-full bg-current opacity-0 pointer-coarse:hidden group-hover:opacity-70 ${edge === "start" ? "top-0" : "bottom-0"}`} />
+                            )) : null}
                           </div>
                         );
                       })}
+
+                      {ghost ? (
+                        <div className="pointer-events-none absolute inset-x-[3px] z-20 overflow-hidden rounded-md border-2 border-dashed bg-emerald-500/15 text-emerald-950 dark:text-emerald-100 px-1.5 text-xs font-semibold leading-4 tabular-nums" style={{ borderColor: "var(--primary)", top: at(ghost.start), height: at(ghost.end - ghost.start) }}>
+                          {(ghost.end - ghost.start) / 60 * hour < 18 ? null : sweep || draft?.end != null ? `${minuteLabel(ghost.start)}–${minuteLabel(ghost.end)} · ${formatDuration(ghost.end - ghost.start)}` : `${minuteLabel(ghost.start)}–…`}
+                        </div>
+                      ) : null}
+
+                      {subject?.date === date && !sweep ? (["start", "end"] as const).map((edge) => (
+                        <div
+                          key={edge}
+                          data-edge={edge}
+                          data-of={editing?.client_id ?? "draft"}
+                          className={`absolute z-[35] grid h-[34px] -translate-x-1/2 -translate-y-1/2 cursor-ns-resize touch-none place-items-center ${viewMode === "week" ? "w-10" : "w-[70px]"} ${edge === "start" ? "left-[65%]" : "left-[88%]"}`}
+                          style={{ top: at(edge === "start" ? subject.start : subject.end) }}
+                        >
+                          <span className={`h-3.5 rounded-full border-[3px] bg-foreground ${viewMode === "week" ? "w-8" : "w-[46px]"}`} style={{ borderColor: "var(--card)" }} />
+                        </div>
+                      )) : null}
                     </div>
                   );
                 })}
@@ -1187,20 +1350,32 @@ export function TimelineEditor({
             </div>
           </div>
         </div>
-      </section>
-
-      {editingBlock ? (
-        <TimelineBlockEditor
-          key={editingId}
-          block={editingBlock}
+      {open ? (
+        <TimelinePopup
+          key={popupKey}
+          ref={popupRef}
+          className={popupPlace}
+          draft={draft}
+          block={editing}
           categories={initialCategories}
+          habits={habits}
+          now={draft ? nowOn(draft.date) : undefined}
+          canUndo={undoSteps.length > 0}
+          revision={revision}
+          onStep={step}
+          onLength={setLength}
+          onCategory={chooseCategory}
+          onUndo={undo}
+          onClose={closePopup}
+          onDelete={deleteEditing}
+          onSplit={splitEditing}
           onChange={applyEdit}
           onContinue={continueTomorrow}
-          onDuplicate={duplicateEditingBlock}
-          onDelete={deleteEditingBlock}
-          onClose={closeEditor}
+          onDuplicate={duplicateEditing}
+          onAlongside={addAlongside}
         />
       ) : null}
+      </section>
     </div>
   );
 }

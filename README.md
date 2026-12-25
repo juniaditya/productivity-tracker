@@ -62,6 +62,10 @@ Legacy external-integration tables remain in hosted Supabase for non-destructive
 - Before saving, the day is read again and merged, so another device's changes are kept. If more than two activities would overlap, nothing is overwritten and the page asks to reload.
 - A failed load shows an error instead of an empty calendar.
 - An activity past midnight is stored as two blocks, one per day.
+- The whole day (00:00–24:00) fits the screen. On phones the calendar zooms in while an activity is open.
+- Tapping or dragging an empty part opens a popup with an unsaved activity; choosing a category saves it and moves on to the next empty time.
+- Touching activities share their boundary: moving it changes both.
+- The usual length and the five most used categories come from the last 60 days.
 
 ## Habit semantics
 

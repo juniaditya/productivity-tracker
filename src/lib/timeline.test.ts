@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { moveItem } from "./order.ts";
-import { type DayBlock, fits, gapAt, mergeDay, sameBlocks } from "./timeline.ts";
+import { type DayBlock, categoryHabits, draftAt, fits, mergeDay, nextFree, resizeEdge, sameBlocks } from "./timeline.ts";
 
 const block = (start: number, end: number, title = "Kerja"): DayBlock =>
   ({ start_minute: start, end_minute: end, category_id: "c", title, note: null });
@@ -11,23 +11,58 @@ test("two activities may overlap, three may not", () => {
   assert.equal(fits([block(0, 60), block(30, 90), block(45, 120)]), false);
 });
 
-test("a tap fills a short gap completely", () => {
-  assert.deepEqual(gapAt([block(480, 720), block(780, 900)], 735), { start_minute: 720, end_minute: 780 });
+const times = (list: DayBlock[]) => list.map((item) => [item.start_minute, item.end_minute]);
+
+test("a tap continues from the previous activity", () => {
+  assert.deepEqual(draftAt([block(0, 420)], 500), { from: 420, to: 1440, start: 420 });
+  assert.deepEqual(draftAt([block(480, 720), block(780, 900)], 765), { from: 720, to: 780, start: 720 });
 });
 
-test("a tap in a long gap gives one hour inside the gap", () => {
-  assert.deepEqual(gapAt([block(0, 390)], 600), { start_minute: 600, end_minute: 660 });
-  assert.deepEqual(gapAt([block(1200, 1260)], 1185), { start_minute: 1140, end_minute: 1200 });
-  assert.deepEqual(gapAt([], 1425), { start_minute: 1380, end_minute: 1440 });
+test("a tap far from the previous activity uses the tapped half hour", () => {
+  assert.deepEqual(draftAt([block(0, 420)], 1005), { from: 420, to: 1440, start: 990 });
+  assert.equal(draftAt([], 1439)?.start, 1410);
 });
 
-test("a past gap today stops at the current time", () => {
-  assert.deepEqual(gapAt([block(480, 780)], 840, 885), { start_minute: 780, end_minute: 885 });
-  assert.deepEqual(gapAt([block(480, 780)], 1200, 885), { start_minute: 1200, end_minute: 1260 });
+test("a tap on an activity is not a new activity", () => {
+  assert.equal(draftAt([block(0, 420)], 419), null);
 });
 
-test("a tap on an occupied minute adds one overlapping hour", () => {
-  assert.deepEqual(gapAt([block(480, 720)], 600), { start_minute: 600, end_minute: 660 });
+test("filling moves on to the next gap, then back to an earlier one", () => {
+  const day = [block(0, 420), block(480, 600), block(660, 1440)];
+  assert.equal(nextFree(day, 600), 600);
+  assert.equal(nextFree(day, 700), 420);
+  assert.equal(nextFree([block(0, 1440)], 0), null);
+  assert.equal(nextFree([block(0, 600), block(60, 120)], 120), 600);
+});
+
+test("a shared edge moves both activities", () => {
+  const day = [block(0, 420), block(420, 450), block(450, 600)];
+  assert.deepEqual(times(resizeEdge(day, day[1], "end", 480)), [[0, 420], [420, 480], [480, 600]]);
+  assert.deepEqual(times(resizeEdge(day, day[1], "start", 390)), [[0, 390], [390, 450], [450, 600]]);
+});
+
+test("an edge leaves its neighbour and itself at least 15 minutes", () => {
+  const day = [block(0, 420), block(420, 450), block(450, 600)];
+  assert.deepEqual(times(resizeEdge(day, day[1], "end", 900))[2], [585, 600]);
+  assert.deepEqual(times(resizeEdge(day, day[1], "end", 0))[1], [420, 435]);
+  assert.deepEqual(times(resizeEdge(day, day[1], "start", 0))[0], [0, 15]);
+});
+
+test("an edge stops at the next activity across a gap and at midnight", () => {
+  const day = [block(60, 120), block(180, 240)];
+  assert.deepEqual(times(resizeEdge(day, day[0], "end", 900)), [[60, 180], [180, 240]]);
+  assert.deepEqual(times(resizeEdge(day, day[1], "end", 2000))[1], [180, 1440]);
+  assert.deepEqual(times(resizeEdge(day, day[0], "start", -30))[0], [0, 120]);
+});
+
+test("an edge next to overlapping activities never makes three at once", () => {
+  const day = [block(0, 60), block(30, 60), block(60, 120), block(75, 200)];
+  assert.equal(fits(resizeEdge(day, day[2], "start", 90)), true);
+});
+
+test("the usual length of a category is the median", () => {
+  const rows = [30, 45, 240].map((length) => ({ ...block(0, length), category_id: "makan" }));
+  assert.deepEqual(categoryHabits(rows), { makan: { count: 3, minutes: 45 } });
 });
 
 test("merge keeps additions from both devices", () => {

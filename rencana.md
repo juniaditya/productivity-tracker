@@ -51,3 +51,13 @@ Acuan: bagian Tahap 3 di [desain.md](desain.md). Dikerjakan langsung di sesi ini
 Yang paling rawan: berkas backup lama yang barisnya dobel, kategori atau habit yang sudah ganti nama, pulihkan dua kali, gagal di tengah jalan, dan streak lama setelah target diubah.
 
 Urutan rilis: migrasi database dulu, baru push. Kode baru membaca tabel yang belum ada di database lama.
+
+# Rencana kerja: mengisi Timeline
+
+Acuan: bagian terakhir di [desain.md](desain.md). Rilis disetujui 26 Desember 2026, tanpa migrasi database.
+
+- [x] 1. Aturan jam di `src/lib/timeline.ts` (`draftAt`, `nextFree`, `resizeEdge`, `categoryHabits`), dengan tes.
+- [x] 2. Popup di `src/components/timeline-popup.tsx`, menggantikan `timeline-block-editor.tsx`.
+- [x] 3. Kalender satu layar, membesar di HP, tarikan, dan Urungkan di `src/components/timeline-editor.tsx`.
+- [x] 4. Tes, lint, build, lalu periksa di browser pada HP, tablet, dan laptop.
+- [x] 5. Disetujui pengguna, lalu rilis. Belum dicoba di HP sungguhan.

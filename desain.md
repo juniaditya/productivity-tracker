@@ -238,3 +238,18 @@ Disetujui 25 Desember 2026.
 | Zona waktu dan preferensi | Tidak diubah |
 
 Pilihan yang ditolak: "Ganti semuanya", karena menghapus catatan setelah tanggal backup.
+
+## Mengisi Timeline: satu layar dengan popup
+
+Disetujui 26 Desember 2026, tanpa perubahan database. Ini mengganti baris kategori di atas kalender, formulir aktivitas, dan aturan isi celah di bagian Lanjutan.
+
+- **Satu layar:** 00:00–24:00 selalu pas di layar. Di HP, kalender membesar selama popup terbuka karena 15 menit di tampilan penuh hanya beberapa piksel.
+- **Isi:** ketuk area kosong. Jam mulai menyambung dari aktivitas sebelumnya kalau jaraknya sampai 3 jam. Ketuk kategori untuk menyimpan, lalu popup maju ke waktu kosong berikutnya.
+- **Empat cara mengatur waktu:** tarik kotak baru, tarik di area kosong, tombol durasi, dan tombol ±15 menit.
+- **Durasi "Biasa":** nilai tengah durasi kategori itu selama 60 hari terakhir, atau 1 jam kalau belum ada data.
+- **Batas bersama:** menggeser batas dua aktivitas yang menempel mengubah keduanya. Di celah, batas berhenti di aktivitas berikutnya.
+- **Detail:** judul, tanggal, jam persis, catatan, lanjut besok, bersamaan, dan gandakan.
+- **Tempat popup:** di bawah pada HP, di samping kolom hari pada tampilan minggu, dan di kanan pada tampilan hari atau HP yang direbahkan.
+- **Urungkan:** sampai 50 langkah, dan tidak menghapus isian dari perangkat lain.
+
+Pilihan yang ditolak: Kuas (mudah meleset di HP) dan Pola (perkiraan bisa tersimpan sebagai fakta).
