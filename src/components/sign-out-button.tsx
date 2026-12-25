@@ -21,9 +21,9 @@ export function SignOutButton() {
     <button
       onClick={signOut}
       disabled={loading}
-      className="mt-2 inline-flex w-full items-center gap-2 rounded-lg px-2 py-2 text-xs font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground disabled:opacity-50"
+      className="mt-2 inline-flex min-h-11 w-full lg:min-h-9 items-center gap-2 rounded-lg px-2 py-2 text-xs font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground disabled:opacity-50"
     >
-      <LogOut className="size-3.5" /> {loading ? "Signing out…" : "Sign out"}
+      <LogOut className="size-3.5" /> {loading ? "Keluar…" : "Keluar"}
     </button>
   );
 }

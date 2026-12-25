@@ -2,49 +2,42 @@
 
 import {
   CalendarDays,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock3,
+  CloudOff,
+  Copy,
   Loader2,
   Plus,
-  Save,
-  Trash2,
-  X,
+  Undo2,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
-  useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { TimelineBlockEditor } from "@/components/timeline-block-editor";
 import {
   dateKeyInTimeZone,
   formatDateKey,
   shiftDateKey,
   sundayWeekRange,
 } from "@/lib/date";
-import { minuteLabel } from "@/lib/format";
+import { minuteLabel, textColor } from "@/lib/format";
 import { createClient } from "@/lib/supabase/client";
+import { type DayBlock, fits, gapAt, mergeDay, sameBlocks } from "@/lib/timeline";
 import type { Category, TimeBlock } from "@/lib/types";
 
 type ViewMode = "week" | "day";
 
 type CalendarBlock = TimeBlock & {
   client_id: string;
-};
-
-type EditorDraft = {
-  client_id: string;
-  activity_date: string;
-  start_minute: number;
-  end_minute: number;
-  category_id: string;
-  title: string;
-  note: string;
 };
 
 type Interaction =
@@ -73,7 +66,6 @@ type Interaction =
       moved: boolean;
     };
 
-
 type PendingMobileTouch = {
   pointerId: number;
   blockId: string;
@@ -85,14 +77,13 @@ type PendingMobileTouch = {
 
 type SavePayloadDay = {
   activity_date: string;
-  blocks: Array<{
-    start_minute: number;
-    end_minute: number;
-    category_id: string;
-    title: string | null;
-    note: string | null;
-  }>;
+  blocks: DayBlock[];
 };
+
+/** `reload`: another device changed the same hours and both versions cannot stand together. */
+type Failure = { label: string; reload?: boolean };
+
+type Notice = { text: string; error?: boolean; undo?: () => void };
 
 type Props = {
   initialDate: string;
@@ -109,6 +100,10 @@ const SNAP = 15;
 const MIN_DURATION = 15;
 const MOBILE_HOLD_MS = 420;
 const MOBILE_SCROLL_THRESHOLD = 10;
+const SAVE_DELAY_MS = 550;
+const RETRY_DELAY_MS = 15_000;
+const BLOCK_COLUMNS = "id,activity_date,start_minute,end_minute,category_id,title,note,source";
+const TOO_MANY = "Sudah ada dua aktivitas di jam itu.";
 
 function makeClientId(block?: TimeBlock) {
   if (block?.id) return `db:${block.id}`;
@@ -140,45 +135,15 @@ function minutesFromPointer(clientY: number, grid: HTMLElement) {
   return snapMinute((clientY - rect.top) / MINUTE_PX);
 }
 
-function minuteToInput(minute: number) {
-  const safe = Math.max(0, Math.min(1439, minute));
-  const hours = Math.floor(safe / 60).toString().padStart(2, "0");
-  const minutes = (safe % 60).toString().padStart(2, "0");
-  return `${hours}:${minutes}`;
-}
-
-function inputToMinute(value: string) {
-  const [hours, minutes] = value.split(":").map(Number);
-  if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return 0;
-  return snapMinute(hours * 60 + minutes);
-}
-
-function textColor(hex: string) {
-  const clean = hex.replace("#", "");
-  if (clean.length !== 6) return "#ffffff";
-  const r = Number.parseInt(clean.slice(0, 2), 16);
-  const g = Number.parseInt(clean.slice(2, 4), 16);
-  const b = Number.parseInt(clean.slice(4, 6), 16);
-  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-  return luminance > 0.64 ? "#111827" : "#ffffff";
-}
-
 function overlaps(a: CalendarBlock, b: CalendarBlock) {
   return a.activity_date === b.activity_date && a.start_minute < b.end_minute && a.end_minute > b.start_minute;
 }
 
 function canPlace(candidate: CalendarBlock, blocks: CalendarBlock[]) {
-  for (let minute = candidate.start_minute; minute < candidate.end_minute; minute += SNAP) {
-    const others = blocks.filter(
-      (block) =>
-        block.client_id !== candidate.client_id &&
-        block.activity_date === candidate.activity_date &&
-        block.start_minute <= minute &&
-        block.end_minute > minute,
-    );
-    if (others.length >= 2) return false;
-  }
-  return true;
+  return fits([
+    ...blocks.filter((block) => block.client_id !== candidate.client_id && block.activity_date === candidate.activity_date),
+    candidate,
+  ]);
 }
 
 function dayLayout(blocks: CalendarBlock[]) {
@@ -200,8 +165,8 @@ function dayLayout(blocks: CalendarBlock[]) {
   return layout;
 }
 
-function formatCompactDate(dateKey: string) {
-  return formatDateKey(dateKey, { weekday: "short", day: "numeric", month: "short" });
+function shortDate(dateKey: string, options: Intl.DateTimeFormatOptions = {}) {
+  return formatDateKey(dateKey, { weekday: undefined, day: "numeric", month: "short", year: undefined, ...options });
 }
 
 function getCurrentMinute(timeZone: string) {
@@ -215,6 +180,27 @@ function getCurrentMinute(timeZone: string) {
   return Number(values.hour ?? 0) * 60 + Number(values.minute ?? 0);
 }
 
+function timeZoneLabel(timeZone: string) {
+  return new Intl.DateTimeFormat("id-ID", { timeZone, timeZoneName: "short" })
+    .formatToParts(new Date())
+    .find((part) => part.type === "timeZoneName")?.value;
+}
+
+async function fetchDays(dates: string[]) {
+  const supabase = createClient();
+  // Without a session the database answers with zero rows, which must not pass for an empty day.
+  const { data: auth } = await supabase.auth.getSession();
+  if (!auth.session) throw new Error("Unauthorized");
+  const { data, error } = await supabase
+    .from("time_blocks")
+    .select(BLOCK_COLUMNS)
+    .in("activity_date", dates)
+    .order("activity_date")
+    .order("start_minute");
+  if (error) throw new Error(error.message);
+  return (data ?? []) as TimeBlock[];
+}
+
 async function postDays(days: SavePayloadDay[], keepalive = false) {
   const response = await fetch("/api/timeline/save", {
     method: "POST",
@@ -224,8 +210,21 @@ async function postDays(days: SavePayloadDay[], keepalive = false) {
     body: JSON.stringify({ days }),
   });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error || "Timeline save failed.");
+  // An expired session is redirected to the login page, which also answers with 200.
+  if (!payload.ok) throw new Error(payload.error || "Unauthorized");
 }
+
+class ConflictError extends Error {}
+
+function toFailure(error: unknown): Failure {
+  const message = error instanceof Error ? error.message : "";
+  if (error instanceof ConflictError) return { label: message, reload: true };
+  if (/fetch|network|load failed/i.test(message)) return { label: "Menunggu koneksi" };
+  if (message === "Unauthorized") return { label: "Sesi habis, masuk lagi" };
+  return { label: "Gagal tersimpan, coba lagi" };
+}
+
+const byDate = (blocks: TimeBlock[], date: string) => blocks.filter((block) => block.activity_date === date);
 
 export function TimelineEditor({
   initialDate,
@@ -252,42 +251,38 @@ export function TimelineEditor({
   const viewTouched = useRef(false);
   const [selectedCategory, setSelectedCategory] = useState(activeCategories[0]?.id ?? "");
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [editorDraft, setEditorDraft] = useState<EditorDraft | null>(null);
   const [loading, setLoading] = useState(false);
-  const [pendingSaves, setPendingSaves] = useState(0);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState<Failure | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [dirtyDates, setDirtyDates] = useState<Set<string>>(() => new Set());
-  const dirtyDatesRef = useRef<Set<string>>(new Set());
+  const dirtyDatesRef = useRef(dirtyDates);
   const dateVersionsRef = useRef<Record<string, number>>({});
+  // What the server held for each day when this device last read or wrote it.
+  const [initialServerDays] = useState(() => Object.fromEntries(
+    Array.from({ length: 7 }, (_, index) => shiftDateKey(initialRangeStart, index))
+      .map((date) => [date, byDate(initialBlocks, date).map(normalize)]),
+  ));
+  const serverDaysRef = useRef<Record<string, DayBlock[]>>(initialServerDays);
+  // Saves without a confirmed answer: the server may hold them even though we saw a failure.
+  const attemptsRef = useRef<Record<string, DayBlock[]>>({});
   const saveChain = useRef<Promise<boolean>>(Promise.resolve(true));
   const interactionRef = useRef<Interaction | null>(null);
   const pendingMobileTouchRef = useRef<PendingMobileTouch | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const timelineGridRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [clockTick, setClockTick] = useState(0);
+  const [, setClockTick] = useState(0);
   const [isMobileInput, setIsMobileInput] = useState(false);
   const [armedBlockId, setArmedBlockId] = useState<string | null>(null);
 
-  blocksRef.current = blocks;
-  dirtyDatesRef.current = dirtyDates;
-
   const rangeEnd = shiftDateKey(rangeStart, 6);
-  const weekDates = useMemo(
-    () => Array.from({ length: 7 }, (_, index) => shiftDateKey(rangeStart, index)),
-    [rangeStart],
-  );
+  const weekDates = Array.from({ length: 7 }, (_, index) => shiftDateKey(rangeStart, index));
   const visibleDates = viewMode === "week" ? weekDates : [selectedDate];
   const todayKey = dateKeyInTimeZone(new Date(), timezone);
-  const currentMinute = useMemo(() => getCurrentMinute(timezone), [timezone, clockTick]);
-  const busy = pendingSaves > 0;
-
-  const visibleBlocks = useMemo(
-    () => blocks.filter((block) => visibleDates.includes(block.activity_date)),
-    [blocks, visibleDates],
-  );
-
+  const currentMinute = getCurrentMinute(timezone);
+  const visibleBlocks = blocks.filter((block) => visibleDates.includes(block.activity_date));
+  const editingBlock = blocks.find((block) => block.client_id === editingId);
 
   useEffect(() => {
     const widthMedia = window.matchMedia("(max-width: 767px)");
@@ -324,174 +319,226 @@ export function TimelineEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rangeStart, viewMode]);
 
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
   function setView(mode: ViewMode) {
     viewTouched.current = true;
     setViewMode(mode);
   }
 
+  function normalize(block: DayBlock): DayBlock {
+    return {
+      start_minute: block.start_minute,
+      end_minute: block.end_minute,
+      category_id: block.category_id,
+      title: block.title?.trim() || categoryMap.get(block.category_id)?.name || null,
+      note: block.note?.trim() || null,
+    };
+  }
+
+  function replaceDirty(next: Set<string>) {
+    dirtyDatesRef.current = next;
+    setDirtyDates(next);
+  }
+
   function markDatesDirty(...dates: string[]) {
-    setMessage(null);
-    setDirtyDates((current) => {
-      const next = new Set(current);
-      for (const date of dates) {
-        next.add(date);
-        dateVersionsRef.current[date] = (dateVersionsRef.current[date] ?? 0) + 1;
+    for (const date of dates) dateVersionsRef.current[date] = (dateVersionsRef.current[date] ?? 0) + 1;
+    replaceDirty(new Set([...dirtyDatesRef.current, ...dates]));
+  }
+
+  function replaceBlocks(next: CalendarBlock[]) {
+    blocksRef.current = next;
+    setBlocks(next);
+  }
+
+  function mutateBlocks(updater: (current: CalendarBlock[]) => CalendarBlock[]) {
+    replaceBlocks(updater(blocksRef.current));
+  }
+
+  function updateBlock(clientId: string, updater: (block: CalendarBlock) => CalendarBlock) {
+    mutateBlocks((current) => current.map((block) => (block.client_id === clientId ? updater(block) : block)));
+  }
+
+  /** Blocks without the drag in progress: a half-finished position is never saved. */
+  function settledBlocks() {
+    const interaction = interactionRef.current;
+    if (!interaction) return blocksRef.current;
+    if (interaction.type === "create") return blocksRef.current.filter((block) => block.client_id !== interaction.blockId);
+    return blocksRef.current.map((block) => (block.client_id === interaction.blockId ? interaction.original : block));
+  }
+
+  function serializeDate(date: string): SavePayloadDay {
+    return {
+      activity_date: date,
+      blocks: settledBlocks()
+        .filter((block) => block.activity_date === date)
+        .sort((a, b) => a.start_minute - b.start_minute || a.end_minute - b.end_minute)
+        .map(normalize),
+    };
+  }
+
+  /** Brings in what another device saved for this day since we last read it. */
+  function applyServerDay(date: string, rows: TimeBlock[]) {
+    const server = rows.map(normalize);
+    const attempt = attemptsRef.current[date];
+    const base = attempt && sameBlocks(attempt, server) ? server : serverDaysRef.current[date] ?? [];
+    const local = settledBlocks()
+      .filter((block) => block.activity_date === date)
+      .map((block) => ({ ...normalize(block), client_id: block.client_id }));
+    const { kept, incoming } = mergeDay(base, server, local);
+    if (incoming.length || kept.length !== local.length) {
+      if (!fits([...kept, ...incoming])) {
+        throw new ConflictError(`${shortDate(date)} berubah di perangkat lain. Muat ulang`);
       }
-      dirtyDatesRef.current = next;
-      return next;
+      const keptIds = new Set(kept.map((block) => block.client_id));
+      const localIds = new Set(local.map((block) => block.client_id));
+      mutateBlocks((current) => [
+        ...current.filter((block) => !localIds.has(block.client_id) || keptIds.has(block.client_id)),
+        ...hydrateBlocks(incoming.map((block) => ({ ...block, activity_date: date, source: "manual" }))),
+      ]);
+    }
+    serverDaysRef.current[date] = server;
+  }
+
+  async function saveDirtyDays() {
+    const dates = [...dirtyDatesRef.current];
+    if (!dates.length) return true;
+    setSaving(true);
+    try {
+      // shortcut: read-then-write leaves a gap of milliseconds between two devices, move the merge into save_timeline_days if both are edited at once
+      const rows = await fetchDays(dates);
+      for (const date of dates) applyServerDay(date, byDate(rows, date));
+      const versions = { ...dateVersionsRef.current };
+      const payload = dates.map(serializeDate);
+      for (const day of payload) attemptsRef.current[day.activity_date] = day.blocks;
+      await postDays(payload);
+      for (const day of payload) {
+        serverDaysRef.current[day.activity_date] = day.blocks;
+        delete attemptsRef.current[day.activity_date];
+      }
+      replaceDirty(new Set([...dirtyDatesRef.current].filter((date) => !dates.includes(date) || dateVersionsRef.current[date] !== versions[date])));
+      setFailure(null);
+      return true;
+    } catch (error) {
+      setFailure(toFailure(error));
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function queueSave() {
+    saveChain.current = saveChain.current.then(saveDirtyDays);
+    return saveChain.current;
+  }
+
+  function refreshWeek() {
+    saveChain.current = saveChain.current.then(async () => {
+      try {
+        const rows = await fetchDays(weekDates);
+        for (const date of weekDates) applyServerDay(date, byDate(rows, date));
+      } catch {
+        // A background refresh may fail silently: the next save reads the server again.
+      }
+      return true;
     });
   }
 
-  function serializeDate(date: string, sourceBlocks = blocksRef.current): SavePayloadDay {
-    return {
-      activity_date: date,
-      blocks: sourceBlocks
-        .filter((block) => block.activity_date === date)
-        .sort((a, b) => a.start_minute - b.start_minute || a.end_minute - b.end_minute)
-        .map((block) => ({
-          start_minute: block.start_minute,
-          end_minute: block.end_minute,
-          category_id: block.category_id,
-          title: block.title?.trim() || categoryMap.get(block.category_id)?.name || null,
-          note: block.note?.trim() || null,
-        })),
-    };
-  }
-
-  const queueSave = useCallback(
-    (silent = false) => {
-      const dates = Array.from(dirtyDatesRef.current);
-      if (!dates.length) {
-        if (!silent) setMessage("Semua perubahan sudah tersimpan.");
-        return saveChain.current;
-      }
-
-      const blockSnapshot = blocksRef.current.map((block) => ({ ...block }));
-      const payload = dates.map((date) => serializeDate(date, blockSnapshot));
-      const versions = Object.fromEntries(dates.map((date) => [date, dateVersionsRef.current[date] ?? 0]));
-
-      setPendingSaves((value) => value + 1);
-      setError(null);
-      if (!silent) setMessage(null);
-
-      const task = saveChain.current.then(async () => {
-        try {
-          await postDays(payload);
-          setDirtyDates((current) => {
-            const next = new Set(current);
-            for (const date of dates) {
-              if ((dateVersionsRef.current[date] ?? 0) === versions[date]) next.delete(date);
-            }
-            dirtyDatesRef.current = next;
-            return next;
-          });
-          setMessage(silent ? "Autosaved" : "Tersimpan");
-          return true;
-        } catch (saveError) {
-          setError(saveError instanceof Error ? saveError.message : "Timeline save failed.");
-          return false;
-        } finally {
-          setPendingSaves((value) => Math.max(0, value - 1));
-        }
-      });
-
-      saveChain.current = task;
-      return task;
-    },
-    // categoryMap only changes if Settings data changes after a navigation.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [categoryMap],
-  );
+  const onSaveTimer = useEffectEvent(() => void queueSave());
 
   useEffect(() => {
-    if (!dirtyDates.size || loading) return;
-    const timer = window.setTimeout(() => void queueSave(true), 550);
+    if (!dirtyDates.size || loading || failure?.reload) return;
+    const timer = window.setTimeout(onSaveTimer, failure ? RETRY_DELAY_MS : SAVE_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [blocks, dirtyDates, loading, queueSave]);
+  }, [blocks, dirtyDates, loading, failure]);
+
+  const onWindowState = useEffectEvent((event: Event) => {
+    const dirty = dirtyDatesRef.current.size > 0;
+    if (event.type === "beforeunload") {
+      if (dirty && failure) event.preventDefault();
+    } else if (event.type === "pagehide") {
+      // Days we never read are left out: saving them blind would erase what the server holds.
+      const days = [...dirtyDatesRef.current].filter((date) => serverDaysRef.current[date]).map(serializeDate);
+      if (!days.length || failure?.reload) return;
+      for (const day of days) attemptsRef.current[day.activity_date] = day.blocks;
+      void postDays(days, true).catch(() => undefined);
+    } else if (dirty) {
+      if (!failure?.reload) void queueSave();
+    } else if (document.visibilityState === "visible") {
+      refreshWeek();
+    }
+  });
 
   useEffect(() => {
-    const navigate = async (event: Event) => {
-      const href = (event as CustomEvent<{ href?: string }>).detail?.href;
-      if (!href) return;
-      const ok = dirtyDatesRef.current.size ? await queueSave(true) : await saveChain.current;
-      if (!ok) {
-        window.dispatchEvent(new Event("focus-ledger:navigation-cancelled"));
-        return;
-      }
+    const handle = (event: Event) => onWindowState(event);
+    const types = ["beforeunload", "pagehide", "online"];
+    types.forEach((type) => window.addEventListener(type, handle));
+    document.addEventListener("visibilitychange", handle);
+    return () => {
+      types.forEach((type) => window.removeEventListener(type, handle));
+      document.removeEventListener("visibilitychange", handle);
+    };
+  }, []);
+
+  const onNavigate = useEffectEvent(async (href: string) => {
+    if (await queueSave()) {
       router.push(href);
+      return;
+    }
+    window.dispatchEvent(new Event("focus-ledger:navigation-cancelled"));
+    setNotice({ text: "Perubahan terakhir belum tersimpan.", error: true });
+  });
+
+  useEffect(() => {
+    const navigate = (event: Event) => {
+      const href = (event as CustomEvent<{ href?: string }>).detail?.href;
+      if (href) void onNavigate(href);
     };
     window.addEventListener("focus-ledger:timeline-navigate", navigate);
     return () => window.removeEventListener("focus-ledger:timeline-navigate", navigate);
-  }, [queueSave, router]);
+  }, []);
 
-  useEffect(() => {
-    const emergencySave = () => {
-      const dates = Array.from(dirtyDatesRef.current);
-      if (!dates.length) return;
-      const payload = dates.map((date) => serializeDate(date, blocksRef.current));
-      void postDays(payload, true).catch(() => undefined);
-    };
-    window.addEventListener("pagehide", emergencySave);
-    window.addEventListener("beforeunload", emergencySave);
-    return () => {
-      window.removeEventListener("pagehide", emergencySave);
-      window.removeEventListener("beforeunload", emergencySave);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [categoryMap]);
-
-  async function fetchWeek(anchorDate: string) {
-    const ok = dirtyDatesRef.current.size ? await queueSave(true) : await saveChain.current;
-    if (!ok) return false;
-
-    const nextRange = sundayWeekRange(anchorDate);
+  async function loadWeek(anchorDate: string) {
+    const start = sundayWeekRange(anchorDate).start;
+    const dates = Array.from({ length: 7 }, (_, index) => shiftDateKey(start, index));
     setLoading(true);
-    setError(null);
-    const supabase = createClient();
-    const { data, error: loadError } = await supabase
-      .from("time_blocks")
-      .select("id,activity_date,start_minute,end_minute,category_id,title,note,source")
-      .gte("activity_date", nextRange.start)
-      .lte("activity_date", nextRange.end)
-      .order("activity_date")
-      .order("start_minute");
-    setLoading(false);
-
-    if (loadError) {
-      setError(loadError.message);
+    try {
+      const rows = await fetchDays(dates);
+      // Edits made while the week was loading still belong to the old week.
+      if (!failure?.reload && !(await queueSave())) return false;
+      setRangeStart(start);
+      replaceBlocks(hydrateBlocks(rows));
+      serverDaysRef.current = Object.fromEntries(dates.map((date) => [date, byDate(rows, date).map(normalize)]));
+      attemptsRef.current = {};
+      replaceDirty(new Set());
+      setFailure(null);
+      return true;
+    } catch (error) {
+      setNotice({ text: toFailure(error).label === "Menunggu koneksi" ? "Tidak ada koneksi." : "Data gagal dimuat.", error: true });
       return false;
+    } finally {
+      setLoading(false);
     }
-
-    setRangeStart(nextRange.start);
-    const nextBlocks = hydrateBlocks((data ?? []) as TimeBlock[]);
-    blocksRef.current = nextBlocks;
-    setBlocks(nextBlocks);
-    setDirtyDates(new Set());
-    dirtyDatesRef.current = new Set();
-    dateVersionsRef.current = {};
-    return true;
   }
 
   async function goToDate(date: string) {
-    const nextRange = sundayWeekRange(date);
-    if (nextRange.start !== rangeStart) {
-      const loaded = await fetchWeek(date);
-      if (!loaded) return;
-    } else if (dirtyDatesRef.current.size) {
-      const saved = await queueSave(true);
-      if (!saved) return;
+    if (!date || loading) return;
+    if (sundayWeekRange(date).start !== rangeStart) {
+      if (!(await queueSave())) {
+        setNotice({ text: "Perubahan terakhir belum tersimpan.", error: true });
+        return;
+      }
+      if (!(await loadWeek(date))) return;
     }
     setSelectedDate(date);
   }
 
-  async function shiftVisible(direction: -1 | 1) {
-    if (viewMode === "day") {
-      await goToDate(shiftDateKey(selectedDate, direction));
-      return;
-    }
-    const nextDate = shiftDateKey(selectedDate, direction * 7);
-    const loaded = await fetchWeek(nextDate);
-    if (loaded) setSelectedDate(nextDate);
+  function shiftVisible(direction: -1 | 1) {
+    return goToDate(shiftDateKey(selectedDate, direction * (viewMode === "day" ? 1 : 7)));
   }
 
   function dateFromPointer(clientX: number) {
@@ -504,34 +551,10 @@ export function TimelineEditor({
     return visibleDates[index] ?? selectedDate;
   }
 
-  function mutateBlocks(updater: (current: CalendarBlock[]) => CalendarBlock[]) {
-    setBlocks((current) => {
-      const next = updater(current);
-      blocksRef.current = next;
-      return next;
-    });
-  }
-
-  function updateBlock(clientId: string, updater: (block: CalendarBlock) => CalendarBlock) {
-    mutateBlocks((current) => current.map((block) => (block.client_id === clientId ? updater(block) : block)));
-  }
-
-  function openEditor(block: CalendarBlock) {
-    setEditingId(block.client_id);
-    setEditorDraft({
-      client_id: block.client_id,
-      activity_date: block.activity_date,
-      start_minute: block.start_minute,
-      end_minute: block.end_minute,
-      category_id: block.category_id,
-      title: block.title ?? categoryMap.get(block.category_id)?.name ?? "",
-      note: block.note ?? "",
-    });
-  }
-
   function closeEditor() {
+    const date = editingBlock?.activity_date;
     setEditingId(null);
-    setEditorDraft(null);
+    if (date) void goToDate(date);
   }
 
   function clearLongPressTimer() {
@@ -546,40 +569,85 @@ export function TimelineEditor({
     pendingMobileTouchRef.current = null;
   }
 
+  const dayBlocksOf = (date: string, exceptId?: string) =>
+    blocksRef.current.filter((block) => block.activity_date === date && block.client_id !== exceptId);
+
+  /** The current time rounded down to a slot, for today only. */
+  const nowOn = (date: string) => (date === todayKey ? Math.floor(currentMinute / SNAP) * SNAP : undefined);
+
   function addBlockAt(date = selectedDate, minute?: number) {
     if (!selectedCategory) return;
-    const category = categoryMap.get(selectedCategory);
-    const start = clampBlockStart(minute ?? Math.min(20 * 60, Math.max(0, snapMinute(currentMinute))), 60);
+    const others = dayBlocksOf(date);
+    const now = nowOn(date);
+    let at = minute;
+    if (at === undefined && now !== undefined) {
+      // The last quarter hour if it is still empty, else after the activity that is running.
+      const last = Math.max(0, now - SNAP);
+      const covering = (at: number) => others.filter((block) => block.start_minute <= at && block.end_minute > at);
+      at = covering(last).length ? Math.max(now, ...covering(now).map((block) => block.end_minute)) : last;
+    }
+    at ??= others.length ? Math.max(...others.map((block) => block.end_minute)) : 480;
     const block: CalendarBlock = {
       client_id: makeClientId(),
       activity_date: date,
-      start_minute: start,
-      end_minute: start + 60,
+      ...gapAt(others, Math.min(1425, at), now),
       category_id: selectedCategory,
-      title: category?.name ?? "Aktivitas",
+      title: categoryMap.get(selectedCategory)?.name ?? null,
       note: null,
       source: "manual",
     };
     if (!canPlace(block, blocksRef.current)) {
-      setError("Waktu tersebut sudah memiliki dua aktivitas. Pilih waktu lain.");
+      setNotice({ text: TOO_MANY, error: true });
       return;
     }
     mutateBlocks((current) => [...current, block]);
     markDatesDirty(date);
-    openEditor(block);
+    setEditingId(block.client_id);
+  }
+
+  async function copyPreviousDay() {
+    const target = selectedDate;
+    const source = shiftDateKey(target, -1);
+    setLoading(true);
+    try {
+      const rows = serverDaysRef.current[source] ? dayBlocksOf(source) : await fetchDays([source]);
+      if (!rows.length) {
+        setNotice({ text: "Hari sebelumnya belum dicatat." });
+        return;
+      }
+      const copies: CalendarBlock[] = rows.map((row) => ({
+        ...normalize(row),
+        activity_date: target,
+        client_id: makeClientId(),
+        source: "manual",
+      }));
+      mutateBlocks((current) => [...current, ...copies]);
+      markDatesDirty(target);
+      const ids = new Set(copies.map((block) => block.client_id));
+      setNotice({
+        text: `${copies.length} aktivitas disalin`,
+        undo: () => {
+          mutateBlocks((current) => current.filter((block) => !ids.has(block.client_id)));
+          markDatesDirty(target);
+        },
+      });
+    } catch {
+      setNotice({ text: "Hari sebelumnya gagal dimuat.", error: true });
+    } finally {
+      setLoading(false);
+    }
   }
 
   function startCreate(event: ReactPointerEvent<HTMLDivElement>, date: string) {
     if (event.pointerType === "touch" || event.button !== 0 || !selectedCategory || !timelineGridRef.current) return;
     const minute = Math.min(1425, minutesFromPointer(event.clientY, timelineGridRef.current));
-    const category = categoryMap.get(selectedCategory);
     const block: CalendarBlock = {
       client_id: makeClientId(),
       activity_date: date,
       start_minute: minute,
       end_minute: Math.min(1440, minute + 60),
       category_id: selectedCategory,
-      title: category?.name ?? "Aktivitas",
+      title: categoryMap.get(selectedCategory)?.name ?? null,
       note: null,
       source: "manual",
     };
@@ -593,7 +661,6 @@ export function TimelineEditor({
       moved: false,
     };
     mutateBlocks((current) => [...current, block]);
-    setError(null);
   }
 
   function startMove(event: ReactPointerEvent<HTMLDivElement>, block: CalendarBlock) {
@@ -617,7 +684,7 @@ export function TimelineEditor({
         if (!current || current.pointerId !== event.pointerId || current.moved) return;
         current.longPressed = true;
         setArmedBlockId(block.client_id);
-        setMessage("Move mode aktif. Lepas jari, lalu drag blok untuk memindahkan; tap area kosong untuk batal.");
+        setNotice({ text: "Geser blok untuk memindahkan. Ketuk area kosong untuk batal." });
         if (typeof navigator !== "undefined" && "vibrate" in navigator) navigator.vibrate(15);
       }, MOBILE_HOLD_MS);
       return;
@@ -634,7 +701,6 @@ export function TimelineEditor({
       moved: false,
     };
     setSelectedDate(block.activity_date);
-    setError(null);
   }
 
   function startResize(
@@ -654,7 +720,6 @@ export function TimelineEditor({
       moved: false,
     };
     setSelectedDate(block.activity_date);
-    setError(null);
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
@@ -735,7 +800,7 @@ export function TimelineEditor({
       pendingMobileTouchRef.current = null;
       if (!pendingTouch.moved && !pendingTouch.longPressed) {
         const block = blocksRef.current.find((item) => item.client_id === pendingTouch.blockId);
-        if (block) openEditor(block);
+        if (block) setEditingId(block.client_id);
       }
       return;
     }
@@ -745,8 +810,17 @@ export function TimelineEditor({
     interactionRef.current = null;
     if (event.pointerType === "touch") setArmedBlockId(null);
 
-    const current = blocksRef.current.find((block) => block.client_id === interaction.blockId);
+    let current = blocksRef.current.find((block) => block.client_id === interaction.blockId);
     if (!current) return;
+
+    if (interaction.type === "create" && !interaction.moved && timelineGridRef.current) {
+      const { top } = timelineGridRef.current.getBoundingClientRect();
+      const minute = Math.max(0, Math.min(1425, Math.floor((event.clientY - top) / MINUTE_PX / SNAP) * SNAP));
+      const date = current.activity_date;
+      current = { ...current, ...gapAt(dayBlocksOf(date, current.client_id), minute, nowOn(date)) };
+      const filled = current;
+      updateBlock(filled.client_id, () => filled);
+    }
 
     if (!canPlace(current, blocksRef.current)) {
       if (interaction.type === "create") {
@@ -756,20 +830,20 @@ export function TimelineEditor({
           items.map((block) => (block.client_id === interaction.blockId ? interaction.original : block)),
         );
       }
-      setError("Maksimal dua aktivitas boleh overlap pada waktu yang sama.");
+      setNotice({ text: TOO_MANY, error: true });
       return;
     }
 
     if (interaction.type === "create") {
       markDatesDirty(current.activity_date);
       setSelectedDate(current.activity_date);
-      openEditor(current);
+      setEditingId(current.client_id);
       return;
     }
 
     if (interaction.type === "move") {
       if (!interaction.moved) {
-        openEditor(current);
+        setEditingId(current.client_id);
         return;
       }
       markDatesDirty(interaction.original.activity_date, current.activity_date);
@@ -804,198 +878,154 @@ export function TimelineEditor({
     if (!isMobileInput || event.target !== event.currentTarget) return;
     if (armedBlockId) {
       setArmedBlockId(null);
-      setMessage(null);
+      setNotice(null);
       return;
     }
     if (!timelineGridRef.current) return;
-    const minute = Math.min(1425, minutesFromPointer(event.clientY, timelineGridRef.current));
+    const { top } = timelineGridRef.current.getBoundingClientRect();
+    const minute = Math.max(0, Math.min(1425, Math.floor((event.clientY - top) / MINUTE_PX / SNAP) * SNAP));
     addBlockAt(date, minute);
   }
 
-  function saveEditor() {
-    if (!editorDraft) return;
-    const original = blocksRef.current.find((block) => block.client_id === editorDraft.client_id);
-    if (!original) return;
-
-    const category = categoryMap.get(editorDraft.category_id);
-    const candidate: CalendarBlock = {
-      ...original,
-      activity_date: editorDraft.activity_date,
-      start_minute: editorDraft.start_minute,
-      end_minute: editorDraft.end_minute,
-      category_id: editorDraft.category_id,
-      title: editorDraft.title.trim() || category?.name || "Aktivitas",
-      note: editorDraft.note.trim() || null,
-    };
-
-    if (candidate.end_minute <= candidate.start_minute) {
-      setError("Jam selesai harus setelah jam mulai.");
-      return;
-    }
-    if (!canPlace(candidate, blocksRef.current)) {
-      setError("Perubahan ini membuat lebih dari dua aktivitas overlap.");
-      return;
-    }
-
-    mutateBlocks((items) => items.map((block) => (block.client_id === candidate.client_id ? candidate : block)));
+  function applyEdit(next: TimeBlock) {
+    const original = blocksRef.current.find((block) => block.client_id === editingId);
+    if (!original) return null;
+    const candidate: CalendarBlock = { ...original, ...next };
+    if (!canPlace(candidate, blocksRef.current)) return TOO_MANY;
+    updateBlock(candidate.client_id, () => candidate);
     markDatesDirty(original.activity_date, candidate.activity_date);
-    setSelectedDate(candidate.activity_date);
-    closeEditor();
+    return null;
   }
 
-  function deleteEditorBlock() {
-    if (!editorDraft) return;
-    const original = blocksRef.current.find((block) => block.client_id === editorDraft.client_id);
-    if (!original) return;
-    mutateBlocks((items) => items.filter((block) => block.client_id !== editorDraft.client_id));
-    markDatesDirty(original.activity_date);
-    closeEditor();
-  }
-
-  function duplicateEditorBlock() {
-    if (!editorDraft) return;
-    const original = blocksRef.current.find((block) => block.client_id === editorDraft.client_id);
-    if (!original) return;
-    const duration = original.end_minute - original.start_minute;
-    const start = clampBlockStart(original.end_minute, duration);
-    const copy: CalendarBlock = {
-      ...original,
-      client_id: makeClientId(),
+  /** An activity past midnight is stored as two blocks, one per day. */
+  function continueTomorrow(next: TimeBlock, endMinute: number) {
+    if (!editingBlock) return null;
+    const tonight: CalendarBlock = { ...editingBlock, ...next, end_minute: 1440 };
+    const tomorrow: CalendarBlock = {
+      ...tonight,
       id: undefined,
+      client_id: makeClientId(),
+      activity_date: shiftDateKey(tonight.activity_date, 1),
+      start_minute: 0,
+      end_minute: endMinute,
+    };
+    if (!canPlace(tonight, blocksRef.current) || !canPlace(tomorrow, blocksRef.current)) return TOO_MANY;
+    mutateBlocks((items) => [...items.map((block) => (block.client_id === tonight.client_id ? tonight : block)), tomorrow]);
+    markDatesDirty(editingBlock.activity_date, tonight.activity_date, tomorrow.activity_date);
+    closeEditor();
+    return null;
+  }
+
+  function deleteEditingBlock() {
+    if (!editingBlock) return;
+    const removed = editingBlock;
+    mutateBlocks((items) => items.filter((block) => block.client_id !== removed.client_id));
+    markDatesDirty(removed.activity_date);
+    setEditingId(null);
+    setNotice({
+      text: "Aktivitas dihapus",
+      undo: () => {
+        if (!canPlace(removed, blocksRef.current)) {
+          setNotice({ text: TOO_MANY, error: true });
+          return;
+        }
+        mutateBlocks((items) => [...items, removed]);
+        markDatesDirty(removed.activity_date);
+      },
+    });
+  }
+
+  function duplicateEditingBlock() {
+    if (!editingBlock) return null;
+    const duration = editingBlock.end_minute - editingBlock.start_minute;
+    const start = clampBlockStart(editingBlock.end_minute, duration);
+    const copy: CalendarBlock = {
+      ...editingBlock,
+      id: undefined,
+      client_id: makeClientId(),
       start_minute: start,
       end_minute: start + duration,
-      title: original.title ? `${original.title} copy` : categoryMap.get(original.category_id)?.name ?? "Aktivitas",
     };
-    if (!canPlace(copy, blocksRef.current)) {
-      setError("Tidak ada ruang untuk duplicate block setelah aktivitas ini.");
-      return;
-    }
+    if (!canPlace(copy, blocksRef.current)) return "Tidak ada ruang setelah aktivitas ini.";
     mutateBlocks((items) => [...items, copy]);
     markDatesDirty(copy.activity_date);
-    openEditor(copy);
+    setEditingId(copy.client_id);
+    return null;
   }
 
+  const headerYear = selectedDate.slice(0, 4) === todayKey.slice(0, 4) ? undefined : "numeric";
   const headerLabel =
     viewMode === "week"
-      ? `${formatCompactDate(rangeStart)} – ${formatCompactDate(rangeEnd)}`
-      : formatDateKey(selectedDate, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+      ? `${shortDate(rangeStart, rangeStart.slice(0, 7) === rangeEnd.slice(0, 7) ? { month: undefined } : {})} – ${shortDate(rangeEnd, { year: headerYear })}`
+      : shortDate(selectedDate, { weekday: "short", year: headerYear });
+  const dayIsEmpty = !loading && !blocks.some((block) => block.activity_date === selectedDate);
+  const navButton = "grid size-11 shrink-0 place-items-center rounded-lg border border-border hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:size-9";
+  const chip = "inline-flex min-h-11 shrink-0 items-center gap-2 rounded-full border px-3.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:min-h-8 sm:px-3";
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden" onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerCancel}>
-      <div className="shrink-0 border-b border-border bg-card p-3 sm:p-4">
-        <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void shiftVisible(-1)}
-              disabled={loading || busy}
-              className="grid size-9 place-items-center rounded-lg border border-border hover:bg-muted disabled:opacity-50"
-              aria-label={viewMode === "week" ? "Previous week" : "Previous day"}
-            >
-              <ChevronLeft className="size-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void goToDate(initialDate)}
-              disabled={loading || busy}
-              className="rounded-lg border border-border px-3 py-2 text-sm font-semibold hover:bg-muted disabled:opacity-50"
-            >
-              Today
-            </button>
-            <button
-              type="button"
-              onClick={() => void shiftVisible(1)}
-              disabled={loading || busy}
-              className="grid size-9 place-items-center rounded-lg border border-border hover:bg-muted disabled:opacity-50"
-              aria-label={viewMode === "week" ? "Next week" : "Next day"}
-            >
-              <ChevronRight className="size-4" />
-            </button>
-            <div className="min-w-0 px-1 text-sm font-semibold sm:text-base">{headerLabel}</div>
+      <h1 className="sr-only">Timeline</h1>
+      <div className="shrink-0 border-b border-border bg-card px-3 py-2 sm:p-4">
+        <div className="flex flex-wrap items-center gap-1 sm:gap-2">
+          <button type="button" onClick={() => void shiftVisible(-1)} disabled={loading} className={navButton} aria-label={viewMode === "week" ? "Minggu sebelumnya" : "Hari sebelumnya"}><ChevronLeft className="size-4" /></button>
+          <div className="relative rounded-lg focus-within:outline-2 focus-within:outline-primary hover:bg-muted">
+            <span aria-hidden="true" className="flex min-h-11 items-center px-1.5 text-sm font-semibold sm:min-h-9 sm:text-base">{headerLabel}</span>
             <input
               type="date"
               value={selectedDate}
               onChange={(event) => void goToDate(event.target.value)}
-              className="rounded-lg border border-border bg-background px-2 py-1.5 text-xs outline-none focus:border-primary"
-              aria-label="Jump to date"
+              onClick={(event) => event.currentTarget.showPicker?.()}
+              className="absolute inset-0 size-full cursor-pointer opacity-0"
+              aria-label="Pilih tanggal"
             />
           </div>
+          <button type="button" onClick={() => void shiftVisible(1)} disabled={loading} className={navButton} aria-label={viewMode === "week" ? "Minggu berikutnya" : "Hari berikutnya"}><ChevronRight className="size-4" /></button>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg border border-border bg-muted/50 p-1">
-              <button
-                type="button"
-                onClick={() => setView("week")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium ${viewMode === "week" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}
-              >
-                <CalendarDays className="size-3.5" /> Week
-              </button>
-              <button
-                type="button"
-                onClick={() => setView("day")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium ${viewMode === "day" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}
-              >
-                <Clock3 className="size-3.5" /> Day
-              </button>
+          <div className="ml-auto flex items-center gap-2">
+            <span role="status" className="text-xs font-medium">
+              {failure ? (
+                <button type="button" onClick={() => void (failure.reload ? loadWeek(rangeStart) : queueSave())} className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-amber-500/10 px-2.5 text-amber-800 focus-visible:outline-2 focus-visible:outline-primary dark:text-amber-300 sm:min-h-9"><CloudOff className="size-4" aria-hidden="true" /> {failure.label}</button>
+              ) : loading || saving || dirtyDates.size ? (
+                <span className="inline-flex items-center gap-1.5 text-muted-foreground"><Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /><span className="sr-only sm:not-sr-only">{loading ? "Memuat" : "Menyimpan"}</span></span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300"><Check className="size-4" aria-hidden="true" /><span className="sr-only sm:not-sr-only">Tersimpan</span></span>
+              )}
+            </span>
+            <div role="group" aria-label="Tampilan" className="inline-flex rounded-lg border border-border bg-muted/50 p-0.5 sm:p-1">
+              {([["week", "Minggu", CalendarDays], ["day", "Hari", Clock3]] as const).map(([mode, label, Icon]) => (
+                <button key={mode} type="button" aria-label={label} aria-pressed={viewMode === mode} onClick={() => setView(mode)} className={`inline-flex min-h-10 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-primary sm:min-h-7 ${viewMode === mode ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}><Icon className="size-4 sm:size-3.5" aria-hidden="true" /><span className="hidden sm:inline">{label}</span></button>
+              ))}
             </div>
-
-            {loading ? (
-              <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" /> Loading</span>
-            ) : busy ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2 py-1 text-xs font-medium text-primary"><Loader2 className="size-3 animate-spin" /> Saving</span>
-            ) : dirtyDates.size ? (
-              <span className="rounded-full bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-700 dark:text-amber-300">Unsaved</span>
-            ) : (
-              <span className="rounded-full bg-emerald-500/10 px-2 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">Saved</span>
-            )}
-
-            <button
-              type="button"
-              onClick={() => void queueSave(false)}
-              disabled={loading || busy}
-              className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground disabled:opacity-50"
-            >
-              {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
-              Save now
-            </button>
           </div>
         </div>
 
-        <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
+        <div className="mt-2 flex gap-2 overflow-x-auto pb-1 [scrollbar-width:none] sm:mt-3">
+          {selectedDate !== todayKey ? <button type="button" onClick={() => void goToDate(todayKey)} disabled={loading} className={`${chip} border-border font-semibold hover:bg-muted`}>Hari ini</button> : null}
+          {dayIsEmpty ? <button type="button" onClick={() => void copyPreviousDay()} className={`${chip} border-primary hover:bg-muted`}><Copy className="size-3.5" aria-hidden="true" /> Salin kemarin</button> : null}
+          <button type="button" onClick={() => addBlockAt()} className={`${chip} border-dashed border-muted-foreground/60 hover:bg-muted`}><Plus className="size-3.5" aria-hidden="true" /> Blok baru</button>
           {activeCategories.map((category) => (
             <button
               type="button"
               key={category.id}
+              aria-pressed={selectedCategory === category.id}
               onClick={() => setSelectedCategory(category.id)}
-              className={`inline-flex shrink-0 items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${selectedCategory === category.id ? "border-foreground bg-foreground text-background" : "border-border hover:bg-muted"}`}
+              className={`${chip} ${selectedCategory === category.id ? "border-foreground bg-foreground text-background" : "border-border hover:bg-muted"}`}
             >
               <span className="size-2 rounded-full" style={{ backgroundColor: category.color }} />
               {category.name}
             </button>
           ))}
-          <button
-            type="button"
-            onClick={() => addBlockAt()}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-dashed border-border px-3 py-1.5 text-xs font-semibold hover:bg-muted"
-          >
-            <Plus className="size-3.5" /> New block
-          </button>
         </div>
       </div>
 
-      {(error || message) ? (
-        <div className="pointer-events-none absolute right-3 top-[7.5rem] z-[70] max-w-sm sm:top-[6.5rem]">
-          {error ? (
-            <div className="rounded-lg border border-rose-500/30 bg-background/95 px-3 py-2 text-sm text-rose-700 shadow-lg backdrop-blur dark:text-rose-300">
-              {error}
-            </div>
-          ) : (
-            <div className="rounded-lg border border-emerald-500/25 bg-background/95 px-3 py-2 text-sm text-emerald-700 shadow-lg backdrop-blur dark:text-emerald-300">
-              {message}
-            </div>
-          )}
-        </div>
-      ) : null}
+      <div aria-live="polite" className="pointer-events-none absolute inset-x-3 bottom-3 z-[70] flex justify-center">
+        {notice ? (
+          <div className={`pointer-events-auto flex min-h-11 items-center gap-3 rounded-lg border bg-card px-3.5 text-sm shadow-lg ${notice.error ? "border-rose-500/40 text-rose-700 dark:text-rose-300" : "border-border"}`}>
+            {notice.text}
+            {notice.undo ? <button type="button" onClick={() => { setNotice(null); notice.undo?.(); }} className="inline-flex min-h-11 items-center gap-1.5 font-semibold text-emerald-700 focus-visible:outline-2 focus-visible:outline-primary dark:text-emerald-300"><Undo2 className="size-4" aria-hidden="true" /> Urungkan</button> : null}
+          </div>
+        ) : null}
+      </div>
 
       <section className="min-h-0 flex-1 overflow-hidden border-x border-b border-border bg-card">
         <div
@@ -1008,7 +1038,7 @@ export function TimelineEditor({
               className="sticky top-0 z-40 grid border-b border-border bg-card/95 backdrop-blur"
               style={{ gridTemplateColumns: `64px repeat(${visibleDates.length}, minmax(0, 1fr))` }}
             >
-              <div className="border-r border-border px-2 py-3 text-center font-mono text-[10px] text-muted-foreground">WITA</div>
+              <div className="border-r border-border px-2 py-3 text-center font-mono text-[10px] text-muted-foreground">{timeZoneLabel(timezone)}</div>
               {visibleDates.map((date) => {
                 const active = date === selectedDate;
                 const today = date === todayKey;
@@ -1020,7 +1050,7 @@ export function TimelineEditor({
                     className={`border-r border-border px-2 py-2 text-center transition-colors last:border-r-0 ${active ? "bg-primary/5" : "hover:bg-muted/60"}`}
                   >
                     <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                      {formatDateKey(date, { weekday: "short" })}
+                      {shortDate(date, { weekday: "short", day: undefined, month: undefined })}
                     </div>
                     <div className={`mx-auto mt-1 grid size-9 place-items-center rounded-full text-lg font-medium ${today ? "bg-primary text-primary-foreground" : ""}`}>
                       {Number(date.slice(-2))}
@@ -1102,7 +1132,10 @@ export function TimelineEditor({
                             key={block.client_id}
                             onPointerDown={(event) => startMove(event, block)}
                             onClick={(event) => event.stopPropagation()}
-                            className={`group absolute overflow-hidden rounded-md border border-black/10 px-2 py-1 shadow-sm transition-[box-shadow,transform] hover:z-30 hover:shadow-md dark:border-white/10 ${armed ? "z-40 ring-2 ring-white/90 ring-offset-2 ring-offset-background" : "z-20"}`}
+                            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setEditingId(block.client_id); } }}
+                            role="button"
+                            tabIndex={0}
+                            className={`group absolute overflow-hidden focus-visible:z-30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground rounded-md border border-black/10 px-2 py-1 shadow-sm transition-[box-shadow,transform] hover:z-30 hover:shadow-md dark:border-white/10 ${armed ? "z-40 ring-2 ring-white/90 ring-offset-2 ring-offset-background" : "z-20"}`}
                             style={{
                               top: block.start_minute * MINUTE_PX + 1,
                               height,
@@ -1156,98 +1189,17 @@ export function TimelineEditor({
         </div>
       </section>
 
-
-      {editingId && editorDraft ? (
-        <div className="fixed inset-0 z-[90] flex items-end justify-center bg-black/45 p-0 backdrop-blur-[2px] sm:items-center sm:p-4" onMouseDown={(event) => { if (event.currentTarget === event.target) closeEditor(); }}>
-          <div className="w-full max-w-lg rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl">
-            <div className="flex items-center justify-between border-b border-border px-4 py-3">
-              <div>
-                <h2 className="font-semibold">Edit activity</h2>
-                <p className="mt-0.5 text-xs text-muted-foreground">15-minute precision · drag the calendar block to move it.</p>
-              </div>
-              <button type="button" onClick={closeEditor} className="grid size-9 place-items-center rounded-lg hover:bg-muted" aria-label="Close editor"><X className="size-4" /></button>
-            </div>
-
-            <div className="space-y-4 p-4">
-              <label className="block text-xs font-medium">
-                Title
-                <input
-                  value={editorDraft.title}
-                  onChange={(event) => setEditorDraft({ ...editorDraft, title: event.target.value })}
-                  maxLength={120}
-                  placeholder="Contoh: JLPT N2 Dokkai"
-                  className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
-                />
-              </label>
-
-              <label className="block text-xs font-medium">
-                Category
-                <select
-                  value={editorDraft.category_id}
-                  onChange={(event) => setEditorDraft({ ...editorDraft, category_id: event.target.value })}
-                  className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
-                >
-                  {activeCategories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
-                </select>
-              </label>
-
-              <div className="grid gap-3 sm:grid-cols-3">
-                <label className="block text-xs font-medium">
-                  Date
-                  <input
-                    type="date"
-                    value={editorDraft.activity_date}
-                    onChange={(event) => setEditorDraft({ ...editorDraft, activity_date: event.target.value })}
-                    className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
-                  />
-                </label>
-                <label className="block text-xs font-medium">
-                  Start
-                  <input
-                    type="time"
-                    step={900}
-                    value={minuteToInput(editorDraft.start_minute)}
-                    onChange={(event) => setEditorDraft({ ...editorDraft, start_minute: inputToMinute(event.target.value) })}
-                    className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
-                  />
-                </label>
-                <label className="block text-xs font-medium">
-                  End
-                  <input
-                    type="time"
-                    step={900}
-                    value={minuteToInput(Math.min(1439, editorDraft.end_minute))}
-                    onChange={(event) => {
-                      const raw = inputToMinute(event.target.value);
-                      setEditorDraft({ ...editorDraft, end_minute: raw <= editorDraft.start_minute ? editorDraft.start_minute + SNAP : raw });
-                    }}
-                    className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
-                  />
-                </label>
-              </div>
-
-              <label className="block text-xs font-medium">
-                Note
-                <textarea
-                  value={editorDraft.note}
-                  onChange={(event) => setEditorDraft({ ...editorDraft, note: event.target.value })}
-                  rows={4}
-                  maxLength={500}
-                  placeholder="Catatan opsional…"
-                  className="mt-1.5 w-full resize-none rounded-lg border border-border bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
-                />
-              </label>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 border-t border-border p-4">
-              <button type="button" onClick={deleteEditorBlock} className="inline-flex items-center gap-2 rounded-lg border border-rose-500/30 px-3 py-2 text-sm font-semibold text-rose-600 hover:bg-rose-500/10"><Trash2 className="size-4" /> Delete</button>
-              <button type="button" onClick={duplicateEditorBlock} className="rounded-lg border border-border px-3 py-2 text-sm font-semibold hover:bg-muted">Duplicate</button>
-              <div className="flex-1" />
-              <button type="button" onClick={closeEditor} className="rounded-lg border border-border px-3 py-2 text-sm font-semibold hover:bg-muted">Cancel</button>
-              <button type="button" onClick={saveEditor} className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground"><Save className="size-4" /> Save</button>
-            </div>
-          </div>
-        </div>
+      {editingBlock ? (
+        <TimelineBlockEditor
+          key={editingId}
+          block={editingBlock}
+          categories={initialCategories}
+          onChange={applyEdit}
+          onContinue={continueTomorrow}
+          onDuplicate={duplicateEditingBlock}
+          onDelete={deleteEditingBlock}
+          onClose={closeEditor}
+        />
       ) : null}
     </div>
   );

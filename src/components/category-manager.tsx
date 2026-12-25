@@ -1,153 +1,147 @@
 "use client";
 
-import { Archive, Loader2, Pencil, Plus, RotateCcw, Save, X } from "lucide-react";
-import { FormEvent, useState } from "react";
+import { Archive, ArrowDown, ArrowUp, Loader2, Pencil, Plus, RotateCcw } from "lucide-react";
+import { type FormEvent, useState } from "react";
+import { ColorPicker } from "@/components/color-picker";
+import { classMeta } from "@/components/insight/chart-parts";
+import { Sheet } from "@/components/sheet";
 import { colorPresets } from "@/lib/constants";
+import { sheetButton, sheetField } from "@/lib/control-styles";
+import { moveItem } from "@/lib/order";
 import { createClient } from "@/lib/supabase/client";
 import type { Category, CategoryClassification } from "@/lib/types";
 
-type Props = {
-  userId: string;
-  initialCategories: Category[];
-};
+const CATEGORY_COLUMNS = "id,user_id,name,color,classification,sort_order,is_active";
 
-type Draft = {
-  name: string;
-  color: string;
-  classification: CategoryClassification;
-};
+type Draft = { id: string | null; name: string; color: string; classification: CategoryClassification };
 
-const classificationOptions: Array<{ value: CategoryClassification; label: string }> = [
-  { value: "productive", label: "Productive" },
-  { value: "recovery", label: "Recovery" },
-  { value: "leisure", label: "Leisure" },
-  { value: "distraction", label: "Distraction" },
-  { value: "neutral", label: "Neutral" },
-];
-
-export function CategoryManager({ userId, initialCategories }: Props) {
-  const [categories, setCategories] = useState(initialCategories);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [showAdd, setShowAdd] = useState(false);
+export function CategoryManager({ userId, initialCategories }: { userId: string; initialCategories: Category[] }) {
+  const [all, setAll] = useState(initialCategories);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft>({ name: "", color: colorPresets[0], classification: "neutral" });
 
-  function addMode() {
-    setEditingId(null);
-    setShowAdd(true);
-    setDraft({ name: "", color: colorPresets[0], classification: "neutral" });
-  }
-
-  function editMode(category: Category) {
-    setShowAdd(false);
-    setEditingId(category.id);
-    setDraft({ name: category.name, color: category.color, classification: category.classification });
-  }
+  const active = all.filter((category) => category.is_active);
+  const archived = all.filter((category) => !category.is_active);
+  const editing = all.find((category) => category.id === draft?.id);
 
   async function saveCategory(event: FormEvent) {
     event.preventDefault();
-    if (!draft.name.trim()) return;
+    if (!draft?.name.trim()) return;
     setSaving(true);
     setError(null);
-    const supabase = createClient();
-
-    if (editingId) {
-      const { data, error: updateError } = await supabase
-        .from("categories")
-        .update({
-          name: draft.name.trim(),
-          color: draft.color,
-          classification: draft.classification,
-        })
-        .eq("id", editingId)
-        .select("id,user_id,name,color,classification,sort_order,is_active")
-        .single();
-      if (updateError) {
-        setError(updateError.message);
-        setSaving(false);
-        return;
-      }
-      setCategories((current) => current.map((item) => (item.id === editingId ? (data as Category) : item)));
-    } else {
-      const { data, error: insertError } = await supabase
-        .from("categories")
-        .insert({
-          user_id: userId,
-          name: draft.name.trim(),
-          color: draft.color,
-          classification: draft.classification,
-          sort_order: (categories.length + 1) * 10,
-          is_active: true,
-        })
-        .select("id,user_id,name,color,classification,sort_order,is_active")
-        .single();
-      if (insertError) {
-        setError(insertError.message);
-        setSaving(false);
-        return;
-      }
-      setCategories((current) => [...current, data as Category]);
-    }
-
+    const values = { name: draft.name.trim(), color: draft.color, classification: draft.classification };
+    const table = createClient().from("categories");
+    const { data, error: saveError } = await (draft.id
+      ? table.update(values).eq("id", draft.id)
+      : table.insert({ ...values, user_id: userId, sort_order: Math.max(0, ...all.map((category) => category.sort_order)) + 10, is_active: true })
+    ).select(CATEGORY_COLUMNS).single();
     setSaving(false);
-    setEditingId(null);
-    setShowAdd(false);
-  }
-
-  async function setActive(category: Category, active: boolean) {
-    setError(null);
-    const supabase = createClient();
-    const { error: updateError } = await supabase
-      .from("categories")
-      .update({ is_active: active })
-      .eq("id", category.id);
-    if (updateError) {
-      setError(updateError.message);
+    if (saveError) {
+      setError(saveError.code === "23505" ? "Nama itu sudah dipakai. Cek juga di arsip." : "Kategori gagal tersimpan. Coba lagi.");
       return;
     }
-    setCategories((current) => current.map((item) => (item.id === category.id ? { ...item, is_active: active } : item)));
+    const saved = data as Category;
+    setAll((current) => (draft.id ? current.map((item) => (item.id === saved.id ? saved : item)) : [...current, saved]));
+    setDraft(null);
   }
 
-  const editorVisible = showAdd || editingId;
+  async function setActive(category: Category, isActive: boolean) {
+    setSaving(true);
+    setError(null);
+    const { error: saveError } = await createClient().from("categories").update({ is_active: isActive }).eq("id", category.id);
+    setSaving(false);
+    if (saveError) {
+      setError(isActive ? "Kategori gagal dipulihkan. Coba lagi." : "Kategori gagal diarsipkan. Coba lagi.");
+      return;
+    }
+    setAll((current) => current.map((item) => (item.id === category.id ? { ...item, is_active: isActive } : item)));
+    setDraft(null);
+  }
+
+  async function move(id: string, step: -1 | 1) {
+    const { list, changed } = moveItem(active, id, step);
+    if (!changed.length) return;
+    const previous = all;
+    setSaving(true);
+    setError(null);
+    setAll([...list, ...archived]);
+    const table = createClient().from("categories");
+    const results = await Promise.all(changed.map((item) => table.update({ sort_order: item.sort_order }).eq("id", item.id)));
+    setSaving(false);
+    if (results.some((result) => result.error)) {
+      setAll(previous);
+      setError("Urutan gagal tersimpan. Coba lagi.");
+    }
+  }
+
+  function openEditor(category?: Category) {
+    setError(null);
+    setDraft(category
+      ? { id: category.id, name: category.name, color: category.color, classification: category.classification }
+      : { id: null, name: "", color: colorPresets[0], classification: "neutral" });
+  }
+
+  const iconButton = "grid size-11 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-30";
+  const errorBox = <p role="alert" className={error ? "rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300" : "sr-only"}>{error}</p>;
+  const label = (category: Category) => (
+    <>
+      <span className="size-3 shrink-0 rounded-full" style={{ background: category.color }} />
+      <span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{category.name}</span><span className="block text-xs text-muted-foreground">{classMeta[category.classification].label}</span></span>
+    </>
+  );
 
   return (
     <div>
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="font-semibold">Activity categories</h2>
-          <p className="mt-1 text-sm text-muted-foreground">Satu level kategori. Warna dan klasifikasi dipakai Timeline serta Insights.</p>
-        </div>
-        <button onClick={addMode} className="inline-flex items-center justify-center gap-2 rounded-lg bg-foreground px-3.5 py-2 text-sm font-medium text-background"><Plus className="size-4" /> Add category</button>
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="font-semibold">Kategori</h2>
+        <button type="button" onClick={() => openEditor()} className={`${sheetButton} border border-border hover:bg-muted`}><Plus className="size-4" aria-hidden="true" /> Tambah</button>
       </div>
+      {draft ? null : errorBox}
 
-      {error ? <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">{error}</div> : null}
+      <ul className="mt-2 divide-y divide-border">
+        {active.map((category, index) => (
+          <li key={category.id} className="flex items-center gap-1 py-1">
+            <span className="flex min-w-0 flex-1 items-center gap-3">{label(category)}</span>
+            <button type="button" disabled={saving || index === 0} onClick={() => void move(category.id, -1)} className={iconButton} aria-label={`Naikkan ${category.name}`}><ArrowUp className="size-4" /></button>
+            <button type="button" disabled={saving || index === active.length - 1} onClick={() => void move(category.id, 1)} className={iconButton} aria-label={`Turunkan ${category.name}`}><ArrowDown className="size-4" /></button>
+            <button type="button" onClick={() => openEditor(category)} className={iconButton} aria-label={`Ubah ${category.name}`}><Pencil className="size-4" /></button>
+          </li>
+        ))}
+      </ul>
 
-      {editorVisible ? (
-        <form onSubmit={saveCategory} className="mt-5 rounded-xl border border-border bg-muted/30 p-4">
-          <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-semibold">{editingId ? "Edit category" : "New category"}</h3><button type="button" onClick={() => { setEditingId(null); setShowAdd(false); }} className="grid size-8 place-items-center rounded-lg hover:bg-muted"><X className="size-4" /></button></div>
-          <div className="mt-3 grid gap-3 md:grid-cols-2">
-            <label className="text-sm font-medium">Name<input required maxLength={40} value={draft.name} onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))} className="mt-1.5 h-10 w-full rounded-lg border border-border bg-background px-3 outline-none focus:border-primary" /></label>
-            <label className="text-sm font-medium">Classification<select value={draft.classification} onChange={(e) => setDraft((d) => ({ ...d, classification: e.target.value as CategoryClassification }))} className="mt-1.5 h-10 w-full rounded-lg border border-border bg-background px-3 outline-none focus:border-primary">{classificationOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
-          </div>
-          <div className="mt-4"><p className="text-sm font-medium">Preset color</p><div className="mt-2 flex flex-wrap gap-2">{colorPresets.map((color) => <button key={color} type="button" onClick={() => setDraft((d) => ({ ...d, color }))} className={`size-8 rounded-lg border-2 ${draft.color === color ? "border-foreground" : "border-transparent"}`} style={{ background: color }} aria-label={`Color ${color}`} />)}</div></div>
-          <button disabled={saving} className="mt-4 inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50">{saving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />} Save category</button>
-        </form>
+      {archived.length ? (
+        <>
+          <h3 className="mt-4 text-xs font-medium text-muted-foreground">Arsip</h3>
+          <ul className="divide-y divide-border">
+            {archived.map((category) => (
+              <li key={category.id} className="flex items-center gap-3 py-1">
+                {label(category)}
+                <button type="button" disabled={saving} onClick={() => void setActive(category, true)} aria-label={`Pulihkan ${category.name}`} className={`${sheetButton} hover:bg-muted`}><RotateCcw className="size-4" aria-hidden="true" /> Pulihkan</button>
+              </li>
+            ))}
+          </ul>
+        </>
       ) : null}
 
-      <div className="mt-5 grid gap-2 sm:grid-cols-2">
-        {[...categories].sort((a, b) => a.sort_order - b.sort_order).map((category) => (
-          <div key={category.id} className={`rounded-lg border border-border px-3 py-3 ${category.is_active ? "bg-background" : "bg-muted/40 opacity-70"}`}>
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-2.5"><span className="size-3 shrink-0 rounded-full" style={{ background: category.color }} /><div className="min-w-0"><p className="truncate text-sm font-medium">{category.name}</p><p className="mt-0.5 text-[10px] capitalize text-muted-foreground">{category.classification} · {category.is_active ? "active" : "archived"}</p></div></div>
-              <div className="flex items-center gap-1">
-                <button onClick={() => editMode(category)} className="grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={`Edit ${category.name}`}><Pencil className="size-3.5" /></button>
-                {category.is_active ? <button onClick={() => setActive(category, false)} className="grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={`Archive ${category.name}`}><Archive className="size-3.5" /></button> : <button onClick={() => setActive(category, true)} className="grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={`Restore ${category.name}`}><RotateCcw className="size-3.5" /></button>}
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
+      {draft ? (
+        <Sheet title={draft.id ? "Ubah kategori" : "Kategori baru"} closeLabel="Tutup" onClose={() => { setDraft(null); setError(null); }}>
+          <form onSubmit={saveCategory} className="space-y-4">
+            <label className="block text-xs font-medium">Nama<input required maxLength={40} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} className={sheetField} /></label>
+            <label className="block text-xs font-medium">
+              Jenis
+              <select value={draft.classification} onChange={(event) => setDraft({ ...draft, classification: event.target.value as CategoryClassification })} className={sheetField}>
+                {Object.entries(classMeta).map(([value, { label: name }]) => <option key={value} value={value}>{name}</option>)}
+              </select>
+            </label>
+            {editing && editing.classification !== draft.classification ? <p className="text-xs text-muted-foreground">Skor Insight yang lama ikut berubah.</p> : null}
+            <ColorPicker value={draft.color} onChange={(color) => setDraft({ ...draft, color })} />
+            {errorBox}
+            <button type="submit" disabled={saving} className={`${sheetButton} w-full justify-center bg-primary text-primary-foreground`}>{saving ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null} Simpan</button>
+          </form>
+          {editing ? <button type="button" disabled={saving} onClick={() => void setActive(editing, false)} className={`${sheetButton} border border-border hover:bg-muted`}><Archive className="size-4" aria-hidden="true" /> Arsipkan</button> : null}
+        </Sheet>
+      ) : null}
     </div>
   );
 }

@@ -4,34 +4,27 @@ import {
   BarChart3,
   CalendarCheck2,
   CalendarClock,
-  LayoutDashboard,
   Loader2,
   Settings2,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { type MouseEvent, type ReactNode, useEffect, useState } from "react";
 import { APP_NAME } from "@/lib/constants";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { SignOutButton } from "@/components/sign-out-button";
 
 const items = [
-  { href: "/", label: "Today", icon: LayoutDashboard },
+  { href: "/", label: "Insight", icon: BarChart3 },
   { href: "/timeline", label: "Timeline", icon: CalendarClock },
   { href: "/habits", label: "Habits", icon: CalendarCheck2 },
-  { href: "/insights", label: "Insights", icon: BarChart3 },
   { href: "/settings", label: "Settings", icon: Settings2 },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const router = useRouter();
   const [pendingHref, setPendingHref] = useState<string | null>(null);
-
-  useEffect(() => {
-    items.forEach(({ href }) => router.prefetch(href));
-  }, [router]);
 
   useEffect(() => {
     setPendingHref(null);
@@ -62,11 +55,10 @@ export function AppShell({ children }: { children: ReactNode }) {
       <Link
         key={href}
         href={href}
-        prefetch
         onClick={(event) => handleNavigation(event, href)}
         aria-busy={pending}
         className={mobile
-          ? `flex min-h-14 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-medium transition-colors ${active || pending ? "text-primary" : "text-muted-foreground"}`
+          ? `flex min-h-14 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-medium transition-colors ${active || pending ? "text-emerald-700 dark:text-emerald-300" : "text-muted-foreground"}`
           : `flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors ${active || pending ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground" : "text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground"}`}
       >
         {pending ? <Loader2 className={mobile ? "size-5 animate-spin" : "size-4 animate-spin"} /> : <Icon className={mobile ? "size-5" : "size-4"} />}
@@ -84,7 +76,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div className="grid size-9 place-items-center rounded-xl bg-primary text-sm font-bold text-primary-foreground">FL</div>
           <div>
             <p className="font-semibold tracking-tight">{APP_NAME}</p>
-            <p className="text-xs text-muted-foreground">Personal productivity ledger</p>
+            <p className="text-xs text-muted-foreground">Catatan produktivitas</p>
           </div>
         </div>
 
@@ -95,7 +87,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <div className="mt-auto border-t border-border pt-4">
           <ThemeToggle />
           <SignOutButton />
-          <p className="mt-3 px-1 text-xs leading-relaxed text-muted-foreground">15-minute timeline · manual habits · personal insights</p>
+          <p className="mt-3 px-1 text-xs leading-relaxed text-muted-foreground">Catatan per 15 menit</p>
         </div>
       </aside>
 
@@ -109,7 +101,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         {children}
       </main>
 
-      <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-border bg-background/95 px-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] pt-1 backdrop-blur lg:hidden">
+      <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-border bg-background/95 px-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] pt-1 backdrop-blur lg:hidden">
         {items.map(({ href, label, icon }) => navItem(href, label, icon, true))}
       </nav>
     </div>
