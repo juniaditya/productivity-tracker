@@ -11,8 +11,8 @@ import { TimePattern } from "@/components/insight/time-pattern";
 import { YearMap } from "@/components/insight/year-map";
 import { shiftDateKey } from "@/lib/date";
 import { formatHours } from "@/lib/format";
-import { DAILY_TARGET, type InsightBlock, type Period, type Range, monthRangeOf, presetRange, previousRange, summarize } from "@/lib/insight";
-import type { Category } from "@/lib/types";
+import { type InsightBlock, type Period, type Range, monthRangeOf, presetRange, previousRange, summarize, targetOn } from "@/lib/insight";
+import type { Category, DailyTarget } from "@/lib/types";
 
 export type InsightCategory = Pick<Category, "id" | "name" | "color" | "classification">;
 
@@ -21,6 +21,7 @@ type Props = {
   minDate: string;
   categories: InsightCategory[];
   blocks: InsightBlock[];
+  targets: DailyTarget[];
   rewards: boolean;
   unlocked: string[];
 };
@@ -57,7 +58,7 @@ function rangeLabel(period: Period, range: Range) {
   return `${dateLabel(range.start)} – ${dateLabel(range.end, { day: "numeric", month: "short", year: "numeric" })}`;
 }
 
-export function InsightView({ today, minDate, categories, blocks, rewards, unlocked }: Props) {
+export function InsightView({ today, minDate, categories, blocks, targets, rewards, unlocked }: Props) {
   const [period, setPeriod] = useState<Period>("month");
   const [anchor, setAnchor] = useState(today);
   const [custom, setCustom] = useState<Range>({ start: today, end: today });
@@ -70,6 +71,8 @@ export function InsightView({ today, minDate, categories, blocks, rewards, unloc
   const score = useMemo(() => summarize(blocks, classes, range, today), [blocks, classes, range, today]);
   const before = useMemo(() => summarize(blocks, classes, previous, today), [blocks, classes, previous, today]);
   const delta = score.percent !== null && before.percent !== null && before.recorded >= 3 ? score.percent - before.percent : null;
+  // A past period keeps the target it had then.
+  const target = targetOn(targets, range.end < today ? range.end : today);
   const draftError = period === "custom" ? rangeError(draft, minDate, today) : null;
 
   function changePeriod(next: Period) {
@@ -145,8 +148,8 @@ export function InsightView({ today, minDate, categories, blocks, rewards, unloc
             <div className="flex items-center gap-3">
               <Target className="size-6 shrink-0 text-muted-foreground" aria-hidden="true" />
               <div className="flex-1">
-                <div className="flex items-baseline justify-between gap-3"><p className="text-xl font-semibold tabular-nums sm:text-2xl">{formatHours(score.average)}<span className="text-sm font-normal text-muted-foreground">/hari</span></p><p className="text-xs text-muted-foreground">target {formatHours(DAILY_TARGET)}</p></div>
-                <div aria-hidden="true" className="mt-2 h-2.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none" style={{ width: `${Math.min(100, (score.average / DAILY_TARGET) * 100)}%`, background: "var(--chart-productive)" }} /></div>
+                <div className="flex items-baseline justify-between gap-3"><p className="text-xl font-semibold tabular-nums sm:text-2xl">{formatHours(score.average)}<span className="text-sm font-normal text-muted-foreground">/hari</span></p><p className="text-xs text-muted-foreground">target {formatHours(target)}</p></div>
+                <div aria-hidden="true" className="mt-2 h-2.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none" style={{ width: `${Math.min(100, (score.average / target) * 100)}%`, background: "var(--chart-productive)" }} /></div>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-x-10 gap-y-4">
@@ -162,7 +165,7 @@ export function InsightView({ today, minDate, categories, blocks, rewards, unloc
       <YearMap key={`y-${range.end}`} range={range} today={today} blocks={blocks} classes={classes} />
       <div className={`grid gap-4 ${rewards ? "xl:grid-cols-2" : ""}`}>
         <TimePattern key={`t-${range.start}-${range.end}`} period={period} range={range} today={today} blocks={blocks} categories={categories} classes={classes} />
-        {rewards ? <RewardCard blocks={blocks} classes={classes} today={today} unlocked={unlocked} /> : null}
+        {rewards ? <RewardCard blocks={blocks} classes={classes} today={today} targets={targets} unlocked={unlocked} /> : null}
       </div>
 
       {openCategory !== null ? <CategoryDetail key={openCategory} cat={openCategory} period={period} range={range} previous={previous} today={today} blocks={blocks} categories={categories} classes={classes} onClose={() => setOpenCategory(null)} /> : null}

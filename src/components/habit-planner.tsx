@@ -7,22 +7,31 @@ import { Sheet } from "@/components/sheet";
 import { colorPresets } from "@/lib/constants";
 import { sheetButton, sheetField } from "@/lib/control-styles";
 import { dateKeyInTimeZone, formatDateKey, monthRange, shiftDateKey, weekRange } from "@/lib/date";
-import { textColor } from "@/lib/format";
+import { formatDuration, textColor } from "@/lib/format";
+import { minutesByDay, suggestedMinutes } from "@/lib/habit-suggestion";
 import { moveItem } from "@/lib/order";
+import { readPages } from "@/lib/supabase/read-pages";
 import { createClient } from "@/lib/supabase/client";
-import type { Habit, HabitCheck } from "@/lib/types";
+import type { Category, Habit, HabitCheck, HabitRule, TimeBlock } from "@/lib/types";
 
 const HABIT_COLUMNS = "id,user_id,name,color,completion_mode,weekly_target,monthly_target,sort_order,is_active";
+
+const thresholds = [15, 30, 45, 60, 90, 120, 180, 240, 300];
+
+type Block = Pick<TimeBlock, "activity_date" | "start_minute" | "end_minute" | "category_id">;
 
 type Props = {
   userId: string;
   timezone: string;
   initialToday: string;
   initialHabits: Habit[];
+  initialRules: HabitRule[];
+  categories: Array<Pick<Category, "id" | "name" | "is_active">>;
+  initialBlocks: Block[];
   initialChecks: Array<Pick<HabitCheck, "habit_id" | "check_date" | "checked">>;
 };
 
-type Draft = { id: string | null; name: string; color: string; weekly: number; monthly: number };
+type Draft = { id: string | null; name: string; color: string; weekly: number; monthly: number; category: string; threshold: number };
 
 const recordKey = (habitId: string, date: string) => `${habitId}:${date}`;
 const dayLabel = (date: string) => formatDateKey(date, { year: undefined });
@@ -37,9 +46,11 @@ function monthDays(month: string) {
   return Array.from({ length: Number(end.slice(8)) }, (_, index) => shiftDateKey(start, index));
 }
 
-export function HabitPlanner({ userId, timezone, initialToday, initialHabits, initialChecks }: Props) {
+export function HabitPlanner({ userId, timezone, initialToday, initialHabits, initialRules, categories, initialBlocks, initialChecks }: Props) {
   const [all, setAll] = useState(initialHabits);
   const [checked, setChecked] = useState(() => new Set(toKeys(initialChecks)));
+  const [rules, setRules] = useState(initialRules);
+  const [minutes, setMinutes] = useState(() => minutesByDay(initialBlocks));
   // Months whose checks are in memory; the first load covers this month and this week.
   const [loadedMonths, setLoadedMonths] = useState(() => new Set([initialToday.slice(0, 7)]));
   const [date, setDate] = useState(initialToday);
@@ -76,17 +87,22 @@ export function HabitPlanner({ userId, timezone, initialToday, initialHabits, in
       setLoading(true);
       setError(null);
       const range = [...missing].sort();
-      const { data, error: loadError } = await createClient()
-        .from("habit_checks")
-        .select("habit_id,check_date,checked")
-        .gte("check_date", `${range[0]}-01`)
-        .lte("check_date", monthDays(range[range.length - 1]).at(-1) ?? next);
+      const from = `${range[0]}-01`;
+      const to = monthDays(range[range.length - 1]).at(-1) ?? next;
+      const supabase = createClient();
+      const [{ data, error: loadError }, blocks] = await Promise.all([
+        supabase.from("habit_checks").select("habit_id,check_date,checked").gte("check_date", from).lte("check_date", to),
+        readPages<Block>((first, last) =>
+          supabase.from("time_blocks").select("activity_date,start_minute,end_minute,category_id").gte("activity_date", from).lte("activity_date", to).order("id").range(first, last),
+        ).catch(() => null),
+      ]);
       setLoading(false);
-      if (loadError) {
+      if (loadError || !blocks) {
         setError("Data gagal dimuat. Coba lagi.");
         return;
       }
       setChecked((current) => new Set([...current, ...toKeys((data ?? []) as Props["initialChecks"])]));
+      setMinutes((current) => new Map([...current, ...minutesByDay(blocks)]));
       setLoadedMonths((current) => new Set([...current, ...missing]));
     }
     setDate(next);
@@ -121,6 +137,19 @@ export function HabitPlanner({ userId, timezone, initialToday, initialHabits, in
     setPending((current) => new Set([...current].filter((item) => item !== key)));
   }
 
+  async function saveRule(habitId: string, { category, threshold }: Draft) {
+    const current = rules.find((rule) => rule.habit_id === habitId);
+    if (category ? current?.category_id === category && current.threshold_minutes === threshold : !current) return true;
+    const table = createClient().from("habit_rules");
+    const rule: HabitRule = { habit_id: habitId, category_id: category, threshold_minutes: threshold };
+    const { error: ruleError } = category
+      ? await table.upsert({ ...rule, user_id: userId, source: "time_tracker", operator: "gte", is_active: true }, { onConflict: "habit_id" })
+      : await table.delete().eq("habit_id", habitId);
+    if (ruleError) return false;
+    setRules([...rules.filter((item) => item.habit_id !== habitId), ...(category ? [rule] : [])]);
+    return true;
+  }
+
   async function saveHabit(event: FormEvent) {
     event.preventDefault();
     if (!draft?.name.trim()) return;
@@ -132,13 +161,21 @@ export function HabitPlanner({ userId, timezone, initialToday, initialHabits, in
       ? table.update(values).eq("id", draft.id)
       : table.insert({ ...values, user_id: userId, sort_order: Math.max(0, ...all.map((habit) => habit.sort_order)) + 10, is_active: true })
     ).select(HABIT_COLUMNS).single();
-    setSaving(false);
     if (saveError) {
+      setSaving(false);
       setError(saveError.code === "23505" ? "Nama itu sudah dipakai. Cek juga di arsip." : "Habit gagal tersimpan. Coba lagi.");
       return;
     }
     const saved = data as Habit;
     setAll((current) => (draft.id ? current.map((habit) => (habit.id === saved.id ? saved : habit)) : [...current, saved]));
+    const ruleSaved = await saveRule(saved.id, draft);
+    setSaving(false);
+    if (!ruleSaved) {
+      // The habit exists now, so a retry must update it.
+      setDraft({ ...draft, id: saved.id });
+      setError("Habit tersimpan, tapi saran dari Timeline gagal. Coba lagi.");
+      return;
+    }
     setDraft(null);
   }
 
@@ -176,9 +213,10 @@ export function HabitPlanner({ userId, timezone, initialToday, initialHabits, in
 
   function openEditor(habit?: Habit) {
     setError(null);
+    const rule = rules.find((item) => item.habit_id === habit?.id);
     setDraft(habit
-      ? { id: habit.id, name: habit.name, color: habit.color, weekly: habit.weekly_target ?? 1, monthly: habit.monthly_target ?? 1 }
-      : { id: null, name: "", color: colorPresets[0], weekly: 3, monthly: 12 });
+      ? { id: habit.id, name: habit.name, color: habit.color, weekly: habit.weekly_target ?? 1, monthly: habit.monthly_target ?? 1, category: rule?.category_id ?? "", threshold: rule?.threshold_minutes ?? 30 }
+      : { id: null, name: "", color: colorPresets[0], weekly: 3, monthly: 12, category: "", threshold: 30 });
   }
 
   const editing = habits.find((habit) => habit.id === draft?.id);
@@ -220,13 +258,15 @@ export function HabitPlanner({ userId, timezone, initialToday, initialHabits, in
         </div>
 
         {habits.length ? (
-          <ul className="mt-4 grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+          <ul className="mt-4 grid items-start gap-2 md:grid-cols-2 xl:grid-cols-3">
             {habits.map((habit) => {
               const on = isChecked(habit, date);
               const done = count(habit, weekDays);
               const target = habit.weekly_target ?? 0;
+              const rule = rules.find((item) => item.habit_id === habit.id);
+              const suggested = on ? null : suggestedMinutes(rule, date, minutes);
               return (
-                <li key={habit.id} className={`flex items-center rounded-xl border transition-colors ${on ? "border-primary bg-primary/10" : "border-border"}`}>
+                <li key={habit.id} className={`flex flex-wrap content-center items-center rounded-xl border transition-colors ${on ? "border-primary bg-primary/10" : "border-border"}`}>
                   <button type="button" aria-pressed={on} onClick={() => void toggle(habit, date)} className="flex min-h-16 min-w-0 flex-1 items-center gap-3 rounded-xl px-3 text-left focus-visible:outline-2 focus-visible:outline-primary">
                     <span className={`grid size-8 shrink-0 place-items-center rounded-full border-2 ${on ? "border-primary bg-primary text-primary-foreground" : "border-muted-foreground/60"}`}>{on ? <Check className="size-5" aria-hidden="true" /> : null}</span>
                     <span className="min-w-0 flex-1">
@@ -240,6 +280,12 @@ export function HabitPlanner({ userId, timezone, initialToday, initialHabits, in
                     </span>
                   </button>
                   <button type="button" onClick={() => openEditor(habit)} aria-label={`Ubah ${habit.name}`} className="grid size-11 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary"><Pencil className="size-4" /></button>
+                  {suggested !== null ? (
+                    <div className="flex w-full items-center gap-2 border-t border-border py-1 pl-3 pr-1 text-xs">
+                      <span className="min-w-0 flex-1">{categories.find((category) => category.id === rule?.category_id)?.name} {formatDuration(suggested)} di Timeline</span>
+                      <button type="button" disabled={pending.has(recordKey(habit.id, date))} onClick={() => void toggle(habit, date)} aria-label={`Centang ${habit.name}`} className={`${sheetButton} text-emerald-700 hover:bg-muted dark:text-emerald-300`}><Check className="size-4" aria-hidden="true" /> Centang</button>
+                    </div>
+                  ) : null}
                 </li>
               );
             })}
@@ -325,6 +371,19 @@ export function HabitPlanner({ userId, timezone, initialToday, initialHabits, in
             <div className="grid grid-cols-2 gap-3">
               <label className="block text-xs font-medium">Target per minggu<input type="number" min={1} max={7} required value={draft.weekly || ""} onChange={(event) => setDraft({ ...draft, weekly: Number(event.target.value) })} className={sheetField} /></label>
               <label className="block text-xs font-medium">Target per bulan<input type="number" min={1} max={31} required value={draft.monthly || ""} onChange={(event) => setDraft({ ...draft, monthly: Number(event.target.value) })} className={sheetField} /></label>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block text-xs font-medium">Saran dari Timeline
+                <select value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.target.value })} className={sheetField}>
+                  <option value="">Tidak ada</option>
+                  {categories.filter((category) => category.is_active || category.id === draft.category).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+                </select>
+              </label>
+              <label className="block text-xs font-medium">Durasi minimal
+                <select value={draft.threshold} disabled={!draft.category} onChange={(event) => setDraft({ ...draft, threshold: Number(event.target.value) })} className={`${sheetField} disabled:opacity-50`}>
+                  {[...new Set([...thresholds, draft.threshold])].sort((a, b) => a - b).map((value) => <option key={value} value={value}>{formatDuration(value)}</option>)}
+                </select>
+              </label>
             </div>
             <ColorPicker value={draft.color} onChange={(color) => setDraft({ ...draft, color })} />
             {errorBox}

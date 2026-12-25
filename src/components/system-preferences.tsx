@@ -3,13 +3,20 @@
 import { Check, Loader2 } from "lucide-react";
 import { useState } from "react";
 import { sheetField } from "@/lib/control-styles";
+import { dateKeyInTimeZone, weekRange } from "@/lib/date";
+import { formatHours } from "@/lib/format";
+import { targetOn } from "@/lib/insight";
 import { createClient } from "@/lib/supabase/client";
-import type { UserSettings } from "@/lib/types";
+import type { DailyTarget, UserSettings } from "@/lib/types";
 
 type Preferences = Pick<UserSettings, "timezone" | "gamification_enabled">;
 
-export function SystemPreferences({ initialSettings, zones }: { initialSettings: UserSettings; zones: string[] }) {
+// 1 to 12 hours, in half hours.
+const targetChoices = Array.from({ length: 23 }, (_, index) => 60 + index * 30);
+
+export function SystemPreferences({ initialSettings, initialTargets, zones }: { initialSettings: UserSettings; initialTargets: DailyTarget[]; zones: string[] }) {
   const [values, setValues] = useState<Preferences>({ timezone: initialSettings.timezone, gamification_enabled: initialSettings.gamification_enabled });
+  const [targets, setTargets] = useState(initialTargets);
   const [state, setState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
 
   async function save(patch: Partial<Preferences>) {
@@ -21,8 +28,28 @@ export function SystemPreferences({ initialSettings, zones }: { initialSettings:
     setState(error ? "failed" : "saved");
   }
 
+  const monday = weekRange(dateKeyInTimeZone(new Date(), values.timezone)).start;
+  const target = targetOn(targets, monday);
+
+  async function saveTarget(minutes: number) {
+    const previous = targets;
+    const next = { effective_from: monday, minutes };
+    setTargets([...targets.filter((item) => item.effective_from !== monday), next]);
+    setState("saving");
+    const { error } = await createClient().from("daily_targets").upsert({ user_id: initialSettings.user_id, ...next }, { onConflict: "user_id,effective_from" });
+    if (error) setTargets(previous);
+    setState(error ? "failed" : "saved");
+  }
+
   return (
     <div className="space-y-4">
+      <label className="block text-sm font-medium">
+        Target produktif per hari
+        <select value={target} disabled={state === "saving"} onChange={(event) => void saveTarget(Number(event.target.value))} aria-describedby="target-note" className={sheetField}>
+          {targetChoices.map((minutes) => <option key={minutes} value={minutes}>{formatHours(minutes)}</option>)}
+        </select>
+        <span id="target-note" className="mt-1.5 block text-xs font-normal text-muted-foreground">{formatHours(target * 7)} per minggu, berlaku mulai minggu ini.</span>
+      </label>
       <label className="block text-sm font-medium">
         Zona waktu
         <select value={values.timezone} disabled={state === "saving"} onChange={(event) => void save({ timezone: event.target.value })} className={sheetField}>

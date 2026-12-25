@@ -1,8 +1,8 @@
 import { monthRange, shiftDateKey, weekRange } from "./date.ts";
-import type { CategoryClassification } from "./types.ts";
+import type { CategoryClassification, DailyTarget } from "./types.ts";
 
-export const DAILY_TARGET = 300;
-export const WEEKLY_TARGET = DAILY_TARGET * 7;
+/** Applies before the first target the user sets. */
+export const DEFAULT_DAILY_TARGET = 300;
 
 /** `cat` is the position of the category in the list the page receives. */
 export type InsightBlock = { date: string; start: number; end: number; cat: number };
@@ -53,6 +53,15 @@ export function classTotals(blocks: InsightBlock[], classes: Classes) {
   const totals = { productive: 0, recovery: 0, leisure: 0, distraction: 0, neutral: 0 };
   for (const block of blocks) totals[classes[block.cat]] += block.end - block.start;
   return totals;
+}
+
+/** The daily target in force on a date. */
+export function targetOn(targets: readonly DailyTarget[], date: string) {
+  let latest: DailyTarget | null = null;
+  for (const target of targets) {
+    if (target.effective_from <= date && (!latest || target.effective_from > latest.effective_from)) latest = target;
+  }
+  return latest?.minutes ?? DEFAULT_DAILY_TARGET;
 }
 
 export const recordedDays = (blocks: InsightBlock[]) => new Set(blocks.map((block) => block.date)).size;
@@ -251,7 +260,7 @@ export function lastWeeks(date: string, count = 8): Range[] {
   });
 }
 
-export function streakFor(blocks: InsightBlock[], classes: Classes, today: string) {
+export function streakFor(blocks: InsightBlock[], classes: Classes, today: string, targets: readonly DailyTarget[] = []) {
   const weekMinutes = new Map<string, number>();
   for (const [date, minutes] of productiveByDay(blocks, classes)) {
     const monday = weekRange(date).start;
@@ -264,7 +273,7 @@ export function streakFor(blocks: InsightBlock[], classes: Classes, today: strin
   let metSinceShield = 0;
 
   for (const [monday, minutes] of [...weekMinutes].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    if (minutes >= WEEKLY_TARGET) {
+    if (minutes >= targetOn(targets, monday) * 7) {
       streak += 1;
       metSinceShield += 1;
       if (metSinceShield >= 4) shield = true;
@@ -287,6 +296,7 @@ export function streakFor(blocks: InsightBlock[], classes: Classes, today: strin
     streak,
     shield,
     minutes: weekMinutes.get(current) ?? 0,
+    target: targetOn(targets, current) * 7,
     weeks: lastWeeks(today).map(({ start }) => ({
       start,
       minutes: weekMinutes.get(start) ?? 0,

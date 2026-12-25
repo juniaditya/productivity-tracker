@@ -47,6 +47,19 @@ export type HabitCheck = {
   note?: string | null;
 };
 
+/** Suggests ticking a habit once a Timeline category reaches this many minutes. */
+export type HabitRule = {
+  habit_id: string;
+  category_id: string;
+  threshold_minutes: number;
+};
+
+/** Applies from `effective_from`, always a Monday, until the next one. */
+export type DailyTarget = {
+  effective_from: string;
+  minutes: number;
+};
+
 export type UserSettings = {
   user_id: string;
   timezone: string;

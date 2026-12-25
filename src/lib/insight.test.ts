@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   bestHours, bucketsFor, categoryTotals, compareRanges, focusFor, longestSession, monthRangeOf, previousRange,
-  presetRange, streakFor, summarize, titleTotals, typicalDay, usualHour, type InsightBlock,
+  presetRange, streakFor, summarize, targetOn, titleTotals, typicalDay, usualHour, type InsightBlock,
 } from "./insight.ts";
 import { readPages } from "./supabase/read-pages.ts";
 
@@ -92,6 +92,16 @@ test("streak: pelindung kembali setelah empat minggu, minggu ini ikut kalau terc
   const r = streakFor([...week("2026-11-02", 2100), ...week("2026-11-09", 60), ...met, ...week("2026-12-14", 60), ...week("2026-12-21", 2100)], classes, TODAY);
   assert.equal(r.weeks[6].status, "protected");
   assert.equal(r.streak, 6);
+});
+
+test("target baru berlaku mulai minggunya, minggu lama tetap", () => {
+  const targets = [{ effective_from: "2026-12-21", minutes: 600 }, { effective_from: "2026-12-07", minutes: 60 }];
+  assert.deepEqual(["2026-12-06", "2026-12-07", "2026-12-20", "2026-12-21"].map((d) => targetOn(targets, d)), [300, 60, 60, 600]);
+  const blocks = [...week("2026-11-30", 2100), ...week("2026-12-07", 420), ...week("2026-12-14", 420), ...week("2026-12-21", 2100)];
+  const r = streakFor(blocks, classes, TODAY, targets);
+  assert.deepEqual(r.weeks.map((w) => w.status).slice(4), ["met", "met", "met", "running"]);
+  assert.equal(r.target, 4200);
+  assert.equal(r.streak, 3);
 });
 
 test("jam terbaik memakai hari yang tercatat saja", () => {

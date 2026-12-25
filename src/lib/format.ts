@@ -4,6 +4,12 @@ export function formatHours(minutes: number) {
   return `${hours.format(minutes / 60)} j`;
 }
 
+export function formatDuration(minutes: number) {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return [h ? `${h}j` : "", m || !h ? `${m}m` : ""].filter(Boolean).join(" ");
+}
+
 export function minuteLabel(minute: number) {
   const h = Math.floor(minute / 60).toString().padStart(2, "0");
   const m = (minute % 60).toString().padStart(2, "0");

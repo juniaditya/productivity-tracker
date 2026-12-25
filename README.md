@@ -70,6 +70,14 @@ Legacy external-integration tables remain in hosted Supabase for non-destructive
 - Weekly/monthly target is the denominator for completion.
 - Habit rows follow `sort_order`, changed with Naik/Turun; color no longer moves a row.
 - Future dates cannot be checked. Archived habits can be restored.
+- A habit can name a Timeline category and a minimum duration. Reaching it shows a suggestion; the check itself stays manual.
+
+## Targets and backup
+
+- The daily target starts on the Monday of the week it is set. Earlier weeks keep the target they had, 5 hours before the first one.
+- Backups are built in the browser and include every manual table, read in a fixed order.
+- Restoring only fills dates without any record and adds missing categories and habits. Existing records, names, and preferences stay as they are. It runs as one transaction.
+- V6 needs `supabase/migrations/20261225073003_daily_targets_and_restore_v6.sql` applied before the app is deployed.
 
 ## V4
 

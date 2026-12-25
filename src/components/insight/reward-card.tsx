@@ -5,9 +5,9 @@ import type { LucideIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Card, Ring, dateLabel } from "@/components/insight/chart-parts";
 import { formatHours } from "@/lib/format";
-import { WEEKLY_TARGET, type InsightBlock, type WeekStatus, streakFor } from "@/lib/insight";
+import { type InsightBlock, type WeekStatus, streakFor } from "@/lib/insight";
 import { milestoneCatalog } from "@/lib/milestones";
-import type { CategoryClassification } from "@/lib/types";
+import type { CategoryClassification, DailyTarget } from "@/lib/types";
 
 const weekLook: Record<WeekStatus, { icon: LucideIcon; label: string; className: string }> = {
   met: { icon: Check, label: "Tercapai", className: "border-transparent bg-primary text-primary-foreground" },
@@ -27,17 +27,17 @@ const badgeIcons: Record<string, LucideIcon> = {
   "50_habit_checks": CheckCheck,
 };
 
-export function RewardCard({ blocks, classes, today, unlocked }: { blocks: InsightBlock[]; classes: CategoryClassification[]; today: string; unlocked: string[] }) {
-  const { streak, minutes, weeks } = useMemo(() => streakFor(blocks, classes, today), [blocks, classes, today]);
+export function RewardCard({ blocks, classes, today, targets, unlocked }: { blocks: InsightBlock[]; classes: CategoryClassification[]; today: string; targets: DailyTarget[]; unlocked: string[] }) {
+  const { streak, minutes, target, weeks } = useMemo(() => streakFor(blocks, classes, today, targets), [blocks, classes, today, targets]);
   const [note, setNote] = useState("");
-  const percent = Math.round((minutes / WEEKLY_TARGET) * 100);
+  const percent = Math.round((minutes / target) * 100);
 
   return (
     <Card label="Reward mingguan">
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-3"><Flame className={`size-9 ${streak ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}`} aria-hidden="true" /><div><p className="text-2xl font-semibold tabular-nums">{streak} minggu</p><p className="text-xs text-muted-foreground">target tercapai</p></div></div>
         <div className="flex items-center gap-3">
-          <div className="text-right"><p className="font-semibold tabular-nums">{formatHours(minutes)}</p><p className="text-xs text-muted-foreground">dari {formatHours(WEEKLY_TARGET)}</p></div>
+          <div className="text-right"><p className="font-semibold tabular-nums">{formatHours(minutes)}</p><p className="text-xs text-muted-foreground">dari {formatHours(target)}</p></div>
           <Ring size={64} percent={percent} label={`Minggu ini ${percent} persen dari target`}><span className="text-xs font-semibold tabular-nums">{percent}%</span></Ring>
         </div>
       </div>

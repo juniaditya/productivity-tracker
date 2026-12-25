@@ -37,3 +37,17 @@ Acuan: [desain.md](desain.md). Dikerjakan langsung di sesi ini, tanpa commit dan
 3. Periode berjalan dibandingkan dengan bagian yang sama dari periode sebelumnya.
 4. Tidur yang melewati tengah malam tetap satu sesi.
 5. Total di daftar kategori sama dengan total di detailnya.
+
+# Rencana kerja: Tahap 3
+
+Acuan: bagian Tahap 3 di [desain.md](desain.md). Dikerjakan langsung di sesi ini. Rilis disetujui 25 Desember 2026; migrasi database sudah diterapkan.
+
+- [x] 1. Aturan target per tanggal di `insight.ts` (`targetOn`, `streakFor`) dan aturan saran di `habit-suggestion.ts`, dengan tes.
+- [x] 2. Migrasi V6: tabel `daily_targets` dan fungsi `restore_backup(p_data, p_dry_run)`, diuji di Postgres lokal.
+- [x] 3. `backup.ts`: kumpulkan dan periksa berkas backup, dengan tes. Rute ekspor lama dihapus.
+- [x] 4. Tampilan: target dan backup di Settings, saran di Habits, target di Insight.
+- [x] 5. Tes, lint, build, lalu periksa di browser pada 375px, 768px, dan 1440px.
+
+Yang paling rawan: berkas backup lama yang barisnya dobel, kategori atau habit yang sudah ganti nama, pulihkan dua kali, gagal di tengah jalan, dan streak lama setelah target diubah.
+
+Urutan rilis: migrasi database dulu, baru push. Kode baru membaca tabel yang belum ada di database lama.

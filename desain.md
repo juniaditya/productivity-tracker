@@ -221,4 +221,20 @@ Disetujui 25 Desember 2026: Tahap 1 dan 2, tanpa perubahan database. Kalender Ti
 - **Habits:** daftar centang harian dengan progres Senin–Minggu, lalu tampilan sebulan. Urutan diatur sendiri, dan arsip bisa dipulihkan.
 - **Settings:** preferensi langsung tersimpan, urutan kategori bisa diatur, kartu Git dihapus.
 
-Tahap 3 belum dikerjakan: saran habit dari Timeline, target jam sendiri, dan pulihkan backup.
+## Tahap 3: saran habit, target sendiri, dan pulihkan backup
+
+Disetujui 25 Desember 2026.
+
+- **Saran habit:** di editor habit, pilih kategori dan durasi minimal. Kalau total kategori itu di Timeline pada tanggal tersebut mencapai batas, Habits menampilkan saran dengan tombol Centang. Habit tidak pernah tercentang sendiri. Memakai tabel lama `habit_rules`.
+- **Target harian:** 1–12 jam per 30 menit di Settings, mingguan 7 kali lipatnya. Berlaku mulai Senin minggu ini. Minggu lama memakai target lamanya, dan sebelum target pertama diatur nilainya 5 jam.
+- **Backup:** dibaca dengan urutan tetap. Sebelumnya data di atas 1.000 baris bisa terlewat atau dobel. Berkas dibuat di browser supaya tidak terkena batas ukuran respons server.
+- **Pulihkan backup:** hanya mengisi yang kosong, dengan ringkasan sebelum konfirmasi dan backup otomatis. Berjalan dalam satu transaksi.
+
+| Data | Yang ditambahkan |
+|---|---|
+| Timeline | Tanggal yang belum punya aktivitas sama sekali |
+| Centang habit | Tanggal yang belum punya centang sama sekali, dan semua centang habit yang baru dipulihkan |
+| Kategori, habit, saran, target, lencana | Yang belum ada. Dicocokkan dengan id, lalu nama |
+| Zona waktu dan preferensi | Tidak diubah |
+
+Pilihan yang ditolak: "Ganti semuanya", karena menghapus catatan setelah tanggal backup.

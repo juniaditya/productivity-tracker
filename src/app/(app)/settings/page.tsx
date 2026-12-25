@@ -1,20 +1,20 @@
-import { Download } from "lucide-react";
+import { BackupPanel } from "@/components/backup-panel";
 import { CategoryManager } from "@/components/category-manager";
 import { SignOutButton } from "@/components/sign-out-button";
 import { SystemPreferences } from "@/components/system-preferences";
 import { ThemeToggle } from "@/components/theme-toggle";
-import { sheetButton } from "@/lib/control-styles";
 import { createClient } from "@/lib/supabase/server";
-import type { Category, UserSettings } from "@/lib/types";
+import type { Category, DailyTarget, UserSettings } from "@/lib/types";
 
 export default async function SettingsPage() {
   const supabase = await createClient();
-  const [{ data: userData }, { data: settings, error: settingsError }, { data: categories, error: categoriesError }] = await Promise.all([
+  const [{ data: userData }, { data: settings, error: settingsError }, { data: categories, error: categoriesError }, { data: targets, error: targetsError }] = await Promise.all([
     supabase.auth.getUser(),
     supabase.from("user_settings").select("user_id,timezone,day_cutoff,gamification_enabled").maybeSingle(),
     supabase.from("categories").select("id,user_id,name,color,classification,sort_order,is_active").order("sort_order"),
+    supabase.from("daily_targets").select("effective_from,minutes"),
   ]);
-  const error = settingsError ?? categoriesError;
+  const error = settingsError ?? categoriesError ?? targetsError;
   if (error) throw new Error(error.message);
 
   const userId = userData.user?.id ?? "";
@@ -37,14 +37,11 @@ export default async function SettingsPage() {
         <ThemeToggle />
       </section>
 
-      <section className={card} aria-label="Preferensi"><SystemPreferences initialSettings={userSettings} zones={zones} /></section>
+      <section className={card} aria-label="Preferensi"><SystemPreferences initialSettings={userSettings} initialTargets={(targets ?? []) as DailyTarget[]} zones={zones} /></section>
 
       <section className={card}><CategoryManager userId={userId} initialCategories={(categories ?? []) as Category[]} /></section>
 
-      <section className={`${card} flex items-center justify-between gap-4`}>
-        <h2 className="font-semibold">Backup</h2>
-        <a href="/api/export/data" className={`${sheetButton} border border-border hover:bg-muted`}><Download className="size-4" aria-hidden="true" /> Unduh</a>
-      </section>
+      <section className={card} aria-label="Backup"><BackupPanel /></section>
 
       <div className="lg:hidden"><SignOutButton /></div>
     </div>

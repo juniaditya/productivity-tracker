@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "test": "node --test src/lib/insight.test.ts src/lib/timeline.test.ts"
+    "test": "node --test src/lib/insight.test.ts src/lib/timeline.test.ts src/lib/habit-suggestion.test.ts src/lib/backup.test.ts"
   },
   "dependencies": {
     "@supabase/ssr": "0.12.7",
