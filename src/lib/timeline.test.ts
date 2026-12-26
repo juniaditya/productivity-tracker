@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { moveItem } from "./order.ts";
-import { type DayBlock, categoryHabits, draftAt, fits, mergeDay, nextFree, resizeEdge, sameBlocks } from "./timeline.ts";
+import { type DayBlock, categoryHabits, draftAt, fits, mergeDay, nextFree, placeDraft, resizeEdge, sameBlocks, sharedRoomAt, sideBlocks } from "./timeline.ts";
 
 const block = (start: number, end: number, title = "Kerja"): DayBlock =>
   ({ start_minute: start, end_minute: end, category_id: "c", title, note: null });
@@ -25,6 +25,48 @@ test("a tap far from the previous activity uses the tapped half hour", () => {
 
 test("a tap on an activity is not a new activity", () => {
   assert.equal(draftAt([block(0, 420)], 419), null);
+});
+
+const study = block(300, 420, "Belajar");
+const meal = block(420, 450, "Makan");
+const phone = (start: number, end: number) => block(start, end, "Main HP");
+const distracting = (item: DayBlock) => item.title === "Main HP";
+
+test("a new activity may run over others, up to where two already run", () => {
+  const day = [study, meal];
+  assert.deepEqual(placeDraft(day, 450, 390, 510), { start: 390, end: 510, over: true, from: 0, to: 1440 });
+  assert.deepEqual(placeDraft(day, 450, 450, 510), { start: 450, end: 510, over: false, from: 450, to: 1440 });
+  const busy = [...day, phone(360, 420)];
+  assert.deepEqual(sharedRoomAt(busy, 430), { from: 420, to: 1440 });
+  assert.equal(sharedRoomAt(busy, 380), null);
+  assert.equal(placeDraft(busy, 380, 380, 400), null);
+  assert.equal(placeDraft(busy, 450, 300, 510)?.start, 420);
+});
+
+test("the distraction is shown beside the others, whichever starts first", () => {
+  const during = phone(360, 420);
+  assert.deepEqual([...sideBlocks([study, meal, during], distracting)], [during]);
+  const long = phone(200, 600);
+  assert.deepEqual([...sideBlocks([study, meal, long], distracting)], [long]);
+  assert.deepEqual([...sideBlocks([study, meal, phone(450, 500)], distracting)], []);
+});
+
+test("without a distraction the lane with fewer, then shorter activities goes beside", () => {
+  const work = block(200, 600, "Kerja");
+  assert.deepEqual([...sideBlocks([study, meal, work], distracting)], [work]);
+  assert.deepEqual([...sideBlocks([work, meal], distracting)], [meal]);
+  const twin = block(300, 420, "Kerja");
+  assert.equal(sideBlocks([study, twin], distracting).size, 1);
+});
+
+test("resizing the second activity leaves the others alone", () => {
+  const during = phone(360, 420);
+  const day = [study, meal, during];
+  const sides = sideBlocks(day, distracting);
+  assert.deepEqual(times(resizeEdge(day, during, "end", 465, sides)), [[300, 420], [420, 450], [360, 465]]);
+  assert.deepEqual(times(resizeEdge(day, study, "end", 435, sides)), [[300, 435], [435, 450], [360, 420]]);
+  const more = [...day, phone(435, 450)];
+  assert.deepEqual(times(resizeEdge(more, during, "end", 600, sideBlocks(more, distracting)))[2], [360, 435]);
 });
 
 test("filling moves on to the next gap, then back to an earlier one", () => {

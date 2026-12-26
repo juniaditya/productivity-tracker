@@ -61,3 +61,11 @@ Acuan: bagian terakhir di [desain.md](desain.md). Rilis disetujui 26 Desember 20
 - [x] 3. Kalender satu layar, membesar di HP, tarikan, dan Urungkan di `src/components/timeline-editor.tsx`.
 - [x] 4. Tes, lint, build, lalu periksa di browser pada HP, tablet, dan laptop.
 - [x] 5. Disetujui pengguna, lalu rilis. Belum dicoba di HP sungguhan.
+
+## Dua kegiatan di satu waktu
+
+- [x] 1. Aturan di `src/lib/timeline.ts` (`sharedRoomAt`, `placeDraft`, `sideBlocks`, `resizeEdge`), dengan tes.
+- [x] 2. Baris tindakan dan "Sambil apa?" di `src/components/timeline-popup.tsx`.
+- [x] 3. Tarikan yang menabrak dan kotak samping di `src/components/timeline-editor.tsx`.
+- [x] 4. Tes, lint, build, lalu periksa di browser pada HP, tablet, dan laptop.
+- [x] 5. Disetujui pengguna, lalu rilis. Belum dicoba di HP sungguhan.

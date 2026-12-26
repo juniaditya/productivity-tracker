@@ -29,6 +29,60 @@ export function roomAt(blocks: Slot[], minute: number) {
   return { from, to };
 }
 
+/** The stretch around a minute where one more activity still fits, or null when two already run. */
+export function sharedRoomAt(blocks: Slot[], minute: number) {
+  const pairs = blocks.flatMap((a, index) => blocks.slice(index + 1).map((b) => ({
+    start_minute: Math.max(a.start_minute, b.start_minute),
+    end_minute: Math.min(a.end_minute, b.end_minute),
+  })));
+  return roomAt(pairs.filter((pair) => pair.start_minute < pair.end_minute), minute);
+}
+
+/**
+ * Fits a new activity to the wanted range, which may run over one other activity at a time.
+ * `anchor` is a minute the new activity already covers. `over` tells that it now shares time;
+ * `from` and `to` are how far it can grow without a change of that.
+ */
+export function placeDraft(blocks: Slot[], anchor: number, from: number, to: number) {
+  const limit = sharedRoomAt(blocks, anchor);
+  if (!limit) return null;
+  const start = Math.max(limit.from, from);
+  const end = Math.min(limit.to, to);
+  const over = blocks.some((block) => block.start_minute < end && block.end_minute > start);
+  return { start, end, over, ...(over ? limit : roomAt(blocks, start) ?? limit) };
+}
+
+/**
+ * Of the activities that share time, the ones shown beside the others. Each connected group has
+ * two lanes: the more distracting one goes to the side, else the one with fewer or shorter activities.
+ */
+export function sideBlocks<T extends Slot>(day: T[], distracting: (block: T) => boolean) {
+  const sides = new Set<T>();
+  let lanes: [T[], T[]] = [[], []];
+  let ends = [0, 0];
+  const minutes = (list: T[]) => list.reduce((sum, block) => sum + block.end_minute - block.start_minute, 0);
+  const share = (list: T[]) => minutes(list.filter(distracting)) / minutes(list);
+  const close = () => {
+    const [first, second] = lanes;
+    if (second.length) {
+      const order = share(second) - share(first) || first.length - second.length || minutes(first) - minutes(second);
+      for (const block of order < 0 ? first : second) sides.add(block);
+    }
+    lanes = [[], []];
+  };
+  for (const block of [...day].sort((a, b) => a.start_minute - b.start_minute || b.end_minute - a.end_minute)) {
+    if (block.start_minute >= Math.max(...ends)) {
+      close();
+      ends = [0, 0];
+    }
+    const lane = ends[0] <= block.start_minute ? 0 : 1;
+    lanes[lane].push(block);
+    ends[lane] = block.end_minute;
+  }
+  close();
+  return sides;
+}
+
 /**
  * Where a new activity starts after a tap: right after the previous one when that is within
  * three hours or the whole gap is that short, otherwise the tapped half hour.
@@ -54,22 +108,24 @@ export function nextFree(blocks: Slot[], after: number) {
 
 /**
  * Moves one edge of an activity. Neighbours that touch this edge move along, so a chain
- * stays closed; across a gap the edge stops at the next activity.
+ * stays closed; across a gap the edge stops at the next activity. Activities in `sides` run
+ * beside the others: they never push anything, and nothing pushes them.
  */
-export function resizeEdge<T extends Slot>(day: T[], target: T, edge: "start" | "end", minute: number): T[] {
-  const others = day.filter((block) => block !== target);
+export function resizeEdge<T extends Slot>(day: T[], target: T, edge: "start" | "end", minute: number, sides = new Set<T>()): T[] {
+  const beside = sides.has(target);
+  const others = day.filter((block) => block !== target && sides.has(block) === beside);
   let at: number;
   let joined: T[];
   if (edge === "end") {
     const after = others.filter((block) => block.start_minute >= target.end_minute);
-    joined = after.filter((block) => block.start_minute === target.end_minute);
+    joined = beside ? [] : after.filter((block) => block.start_minute === target.end_minute);
     const limit = joined.length
       ? Math.min(...joined.map((block) => block.end_minute - STEP))
       : Math.min(1440, ...after.map((block) => block.start_minute));
     at = Math.max(target.start_minute + STEP, Math.min(limit, minute));
   } else {
     const before = others.filter((block) => block.end_minute <= target.start_minute);
-    joined = before.filter((block) => block.end_minute === target.start_minute);
+    joined = beside ? [] : before.filter((block) => block.end_minute === target.start_minute);
     const limit = joined.length
       ? Math.max(...joined.map((block) => block.start_minute + STEP))
       : Math.max(0, ...before.map((block) => block.end_minute));

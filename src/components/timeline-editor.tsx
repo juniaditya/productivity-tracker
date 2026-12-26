@@ -31,7 +31,7 @@ import {
 } from "@/lib/date";
 import { formatDuration, minuteLabel, textColor } from "@/lib/format";
 import { createClient } from "@/lib/supabase/client";
-import { categoryHabits, type DayBlock, draftAt, fits, mergeDay, nextFree, resizeEdge, roomAt, sameBlocks } from "@/lib/timeline";
+import { categoryHabits, type DayBlock, draftAt, fits, mergeDay, nextFree, placeDraft, resizeEdge, roomAt, sameBlocks, sharedRoomAt, sideBlocks } from "@/lib/timeline";
 import type { Category, TimeBlock } from "@/lib/types";
 
 type ViewMode = "week" | "day";
@@ -45,6 +45,9 @@ type Popup = { mode: "new"; draft: Draft } | { mode: "edit"; id: string };
 /** `before` holds the replaced versions, `ids` every activity the step touched. */
 type UndoStep = { before: CalendarBlock[]; ids: string[]; popup: Popup | null; tag?: string };
 
+type Sweep = { date: string; start: number; end: number; over: boolean };
+
+/** `swept` and `latest` hold the last position: on release the screen may not have caught up yet. */
 type Gesture = {
   pointerId: number;
   touch: boolean;
@@ -54,10 +57,11 @@ type Gesture = {
   y: number;
   moved: boolean;
 } & (
-  | { kind: "empty"; anchor: number; room: { from: number; to: number } | null }
-  | { kind: "block"; original: CalendarBlock; moving: boolean }
+  /** `room` is the empty stretch it started in, or null when it started on an activity. */
+  | { kind: "empty"; anchor: number; room: { from: number; to: number } | null; swept?: Sweep }
+  | { kind: "block"; anchor: number; original: CalendarBlock; moving: boolean }
   | { kind: "edge"; edge: "start" | "end"; id: string; day: CalendarBlock[] }
-  | { kind: "draft-edge"; edge: "start" | "end"; before: Draft; popup: Popup | null }
+  | { kind: "draft-edge"; edge: "start" | "end"; before: Draft; latest: Draft; popup: Popup | null }
 );
 
 type SavePayloadDay = {
@@ -85,6 +89,8 @@ const ZOOM_HOUR = 66;
 const MIN_HOUR = 12;
 const PAD = 10;
 const SNAP = 15;
+/** How far a drag must pass a neighbour before it runs over it, so that touching it stays easy. */
+const HOLD_BACK_PX = 12;
 const HOLD_MS = 420;
 const DRAG_THRESHOLD = 8;
 /** Shorter than this, an activity is hard to hit, so taps close by count too. */
@@ -139,34 +145,11 @@ function gapsBetween(blocks: CalendarBlock[]) {
   return gaps;
 }
 
-function overlaps(a: CalendarBlock, b: CalendarBlock) {
-  return a.activity_date === b.activity_date && a.start_minute < b.end_minute && a.end_minute > b.start_minute;
-}
-
 function canPlace(candidate: CalendarBlock, blocks: CalendarBlock[]) {
   return fits([
     ...blocks.filter((block) => block.client_id !== candidate.client_id && block.activity_date === candidate.activity_date),
     candidate,
   ]);
-}
-
-function dayLayout(blocks: CalendarBlock[]) {
-  const sorted = [...blocks].sort(
-    (a, b) => a.start_minute - b.start_minute || a.end_minute - b.end_minute,
-  );
-  const laneEnd = [-1, -1];
-  const layout = new Map<string, { lane: number; split: boolean }>();
-
-  for (const block of sorted) {
-    const lane = laneEnd[0] <= block.start_minute ? 0 : 1;
-    laneEnd[lane] = block.end_minute;
-    const split = sorted.some(
-      (other) => other.client_id !== block.client_id && overlaps(block, other),
-    );
-    layout.set(block.client_id, { lane, split });
-  }
-
-  return layout;
 }
 
 function shortDate(dateKey: string, options: Intl.DateTimeFormatOptions = {}) {
@@ -251,7 +234,7 @@ export function TimelineEditor({
   const [viewMode, setViewMode] = useState<ViewMode>("week");
   const viewTouched = useRef(false);
   const [popup, setPopup] = useState<Popup | null>(null);
-  const [sweep, setSweep] = useState<{ date: string; start: number; end: number } | null>(null);
+  const [sweep, setSweep] = useState<Sweep | null>(null);
   const [undoSteps, setUndoSteps] = useState<UndoStep[]>([]);
   const [revision, setRevision] = useState(0);
   const habits = useMemo(() => categoryHabits(recentBlocks), [recentBlocks]);
@@ -751,6 +734,10 @@ export function TimelineEditor({
   const dayBlocksOf = (date: string, exceptId?: string) =>
     blocksRef.current.filter((block) => block.activity_date === date && block.client_id !== exceptId);
 
+  /** Which of a day's overlapping activities are drawn beside the others. */
+  const sidesOf = (day: CalendarBlock[]) =>
+    sideBlocks(day, (block) => categoryMap.get(block.category_id)?.classification === "distraction");
+
   /** The current time rounded down to a slot, for today only. */
   const nowOn = (date: string) => (date === todayKey ? Math.floor(currentMinute / SNAP) * SNAP : undefined);
 
@@ -784,16 +771,27 @@ export function TimelineEditor({
   function resizeEditing(edge: "start" | "end", minute: number) {
     if (!editing) return;
     const day = dayBlocksOf(editing.activity_date);
-    const resized = new Map(resizeEdge(day, editing, edge, minute).map((block) => [block.client_id, block]));
+    const resized = new Map(resizeEdge(day, editing, edge, minute, sidesOf(day)).map((block) => [block.client_id, block]));
     commit(blocksRef.current.map((block) => resized.get(block.client_id) ?? block));
   }
 
+  /** A draft may run over other activities; it is then their second one. */
   function moveDraftEdge(from: Draft, edge: "start" | "end", minute: number): Draft {
     const end = draftEnd(from);
-    if (edge === "end") return { ...from, end: Math.max(from.start + SNAP, Math.min(from.to, minute)) };
     // Without a chosen end the length still follows the category, so only the start moves.
-    if (from.end === null) return { ...from, start: Math.max(from.from, Math.min(from.to - SNAP, minute)) };
-    return { ...from, start: Math.max(from.from, Math.min(end - SNAP, minute)) };
+    if (edge === "start" && from.end === null && minute >= from.from && minute <= from.to - SNAP) return { ...from, start: minute };
+    const start = edge === "start" ? Math.min(end - SNAP, minute) : from.start;
+    const stop = edge === "end" ? Math.max(from.start + SNAP, minute) : end;
+    const place = placeDraft(dayBlocksOf(from.date), from.start, start, stop);
+    return place ? { ...from, ...place } : from;
+  }
+
+  /** The neighbour's edge holds a drag back a little. */
+  function heldBack(minute: number, room: { from: number; to: number }) {
+    const slack = Math.max(SNAP, HOLD_BACK_PX / hourRef.current * 60);
+    if (minute > room.to && minute < room.to + slack) return room.to;
+    if (minute < room.from && minute > room.from - slack) return room.from;
+    return minute;
   }
 
   function step(edge: "start" | "end", delta: number) {
@@ -803,7 +801,7 @@ export function TimelineEditor({
 
   function setLength(minutes: number | null) {
     if (editing && minutes !== null) resizeEditing("end", editing.start_minute + minutes);
-    else if (draft) adjustDraft({ ...draft, end: minutes === null ? null : Math.min(draft.to, draft.start + minutes) });
+    else if (draft && (minutes !== null || !draft.over)) adjustDraft({ ...draft, end: minutes === null ? null : Math.min(draft.to, draft.start + minutes) });
   }
 
   function chooseCategory(id: string) {
@@ -831,6 +829,7 @@ export function TimelineEditor({
       return;
     }
     commit([...blocksRef.current, block]);
+    if (draft.stay) return setPopup({ mode: "edit", id: block.client_id });
     const day = dayBlocksOf(draft.date);
     const free = nextFree(day, block.end_minute);
     const room = free === null ? null : roomAt(day, free);
@@ -901,7 +900,7 @@ export function TimelineEditor({
     if (handle) {
       const edge = handle.dataset.edge as "start" | "end";
       if (handle.dataset.of === "draft" && draft) {
-        gestureRef.current = { ...base, kind: "draft-edge", edge, before: draft, popup };
+        gestureRef.current = { ...base, kind: "draft-edge", edge, before: draft, latest: draft, popup };
         requestAnimationFrame(glide);
         return;
       }
@@ -914,11 +913,12 @@ export function TimelineEditor({
     }
 
     const block = blockUnder(event, date, minute);
+    const anchor = Math.floor(minute / SNAP) * SNAP;
     if (!block) {
-      gestureRef.current = { ...base, kind: "empty", anchor: Math.floor(minute / SNAP) * SNAP, room: roomAt(dayBlocksOf(date), minute) };
+      gestureRef.current = { ...base, kind: "empty", anchor, room: roomAt(dayBlocksOf(date), minute) };
       return;
     }
-    const gesture: Gesture = { ...base, kind: "block", original: block, moving: false };
+    const gesture: Gesture = { ...base, kind: "block", anchor, original: block, moving: false };
     gestureRef.current = gesture;
     if (touch && !zoomed && !scrolls) {
       clearHold();
@@ -935,14 +935,16 @@ export function TimelineEditor({
     const gesture = gestureRef.current;
     const grid = timelineGridRef.current;
     if (!grid || !gesture) return;
-    const minute = snapMinute(minuteAt(gesture.y, grid));
+    const raw = minuteAt(gesture.y, grid);
+    const minute = snapMinute(raw);
     if (gesture.kind === "draft-edge") {
       const from = { ...gesture.before, end: draftEnd(gesture.before) };
-      setPopup({ mode: "new", draft: moveDraftEdge(from, gesture.edge, minute) });
+      gesture.latest = moveDraftEdge(from, gesture.edge, from.over ? minute : snapMinute(heldBack(raw, from)));
+      setPopup({ mode: "new", draft: gesture.latest });
     } else if (gesture.kind === "edge") {
       const target = gesture.day.find((block) => block.client_id === gesture.id);
       if (!target) return;
-      const resized = new Map(resizeEdge(gesture.day, target, gesture.edge, minute).map((block) => [block.client_id, block]));
+      const resized = new Map(resizeEdge(gesture.day, target, gesture.edge, minute, sidesOf(gesture.day)).map((block) => [block.client_id, block]));
       mutateBlocks((current) => current.map((block) => resized.get(block.client_id) ?? block));
     }
   }
@@ -965,6 +967,20 @@ export function TimelineEditor({
     requestAnimationFrame(glide);
   }
 
+  /** Marks out a new activity from where the finger or mouse went down. */
+  function sweepTo(gesture: Extract<Gesture, { kind: "empty" }>, minute: number) {
+    const held = gesture.room ? heldBack(minute, gesture.room) : minute;
+    const place = placeDraft(
+      dayBlocksOf(gesture.date),
+      gesture.anchor,
+      Math.min(gesture.anchor, Math.floor(held / SNAP) * SNAP),
+      Math.max(gesture.anchor + SNAP, Math.ceil(held / SNAP) * SNAP),
+    );
+    if (!place) return setNotice({ text: TOO_MANY, error: true });
+    gesture.swept = { date: gesture.date, start: place.start, end: place.end, over: place.over };
+    setSweep(gesture.swept);
+  }
+
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const gesture = gestureRef.current;
     const grid = timelineGridRef.current;
@@ -978,15 +994,18 @@ export function TimelineEditor({
       dragEdge();
     } else if (gesture.kind === "empty") {
       // Zoomed in, a finger on empty space scrolls instead.
-      if (!gesture.room || (gesture.touch && (zoomed || scrolls))) return;
-      const minute = minuteAt(event.clientY, grid);
-      setSweep({
-        date: gesture.date,
-        start: Math.max(gesture.room.from, Math.min(gesture.anchor, Math.floor(minute / SNAP) * SNAP)),
-        end: Math.min(gesture.room.to, Math.max(gesture.anchor + SNAP, Math.ceil(minute / SNAP) * SNAP)),
-      });
+      if (gesture.touch && (zoomed || scrolls)) return;
+      sweepTo(gesture, minuteAt(event.clientY, grid));
     } else {
-      if (gesture.touch && !gesture.moving) return clearHold();
+      if (gesture.touch && !gesture.moving) {
+        // A finger that moves straight away marks a second activity; holding first moves this one.
+        clearHold();
+        if (zoomed || scrolls) return;
+        const { pointerId, touch, date, startX, startY, y, moved, anchor } = gesture;
+        const marking = { pointerId, touch, date, startX, startY, y, moved, kind: "empty" as const, anchor, room: null };
+        gestureRef.current = marking;
+        return sweepTo(marking, minuteAt(event.clientY, grid));
+      }
       gesture.moving = true;
       const { original } = gesture;
       const duration = original.end_minute - original.start_minute;
@@ -1008,14 +1027,16 @@ export function TimelineEditor({
       commit(blocksRef.current, before);
       setRevision((value) => value + 1);
     } else if (gesture.kind === "draft-edge") {
-      if (gesture.moved && draft) adjustDraft(draft, gesture.popup);
+      if (gesture.moved) adjustDraft(gesture.latest, gesture.popup);
       setRevision((value) => value + 1);
     } else if (gesture.kind === "empty") {
       setSweep(null);
-      if (sweep && gesture.room) {
+      const { swept } = gesture;
+      const place = swept && placeDraft(dayBlocksOf(swept.date), swept.start, swept.start, swept.end);
+      if (place) {
         setNotice(null);
-        setSelectedDate(sweep.date);
-        setPopup({ mode: "new", draft: { ...gesture.room, ...sweep } });
+        setSelectedDate(gesture.date);
+        setPopup({ mode: "new", draft: { date: gesture.date, ...place, stay: !gesture.room } });
       } else if (!gesture.moved) {
         const minute = minuteAt(gesture.startY, grid);
         const inDraft = subject && draft && subject.date === gesture.date && minute >= subject.start && minute < subject.end;
@@ -1113,15 +1134,21 @@ export function TimelineEditor({
     return null;
   }
 
-  /** A second activity at the same time, such as listening while travelling. */
+  /** Room for a second activity during this one: its second half, else its first free slot. */
+  function alongsideOf(block: CalendarBlock) {
+    const { activity_date: date, start_minute: start, end_minute: end } = block;
+    const middle = start + Math.round((end - start) / 2 / SNAP) * SNAP;
+    const day = blocks.filter((other) => other.activity_date === date);
+    const slots = [middle < end ? middle : start, ...Array.from({ length: (end - start) / SNAP }, (_, index) => start + index * SNAP)];
+    const slot = slots.find((minute) => sharedRoomAt(day, minute));
+    const place = slot === undefined ? null : placeDraft(day, slot, slot, end);
+    return place && { date, ...place, stay: true };
+  }
+
+  const alongside = editing && alongsideOf(editing);
+
   function addAlongside() {
-    if (!editing) return;
-    const { activity_date: date, start_minute: start, end_minute: end } = editing;
-    if (dayBlocksOf(date, editing.client_id).some((block) => block.start_minute < end && block.end_minute > start)) {
-      setNotice({ text: TOO_MANY, error: true });
-      return;
-    }
-    setPopup({ mode: "new", draft: { date, start, end, from: start, to: end } });
+    if (alongside) setPopup({ mode: "new", draft: alongside });
   }
 
   const headerYear = selectedDate.slice(0, 4) === todayKey.slice(0, 4) ? undefined : "numeric";
@@ -1134,7 +1161,7 @@ export function TimelineEditor({
   const gutter = `${compact ? 48 : 64}px`;
   const docked = open && !compact && viewMode === "day";
   const popupPlace = compact
-    ? "fixed inset-x-0 bottom-0 z-50 flex max-h-[72svh] rounded-t-2xl shadow-[0_-10px_34px_rgb(0_0_0/0.2)] pb-[max(0.75rem,env(safe-area-inset-bottom))] sheet-in"
+    ? "fixed inset-x-0 bottom-0 z-50 flex max-h-[72svh] rounded-t-2xl shadow-[0_-10px_34px_rgb(0_0_0/0.2)] sheet-in"
     : docked
       ? "absolute right-2 top-2 z-50 flex max-h-[calc(100%-1rem)] w-[340px] rounded-2xl shadow-sm"
       : "fixed z-50 flex max-h-[calc(100svh-1rem)] w-[340px] rounded-2xl shadow-2xl";
@@ -1258,8 +1285,9 @@ export function TimelineEditor({
 
                 {visibleDates.map((date) => {
                   const dayBlocks = visibleBlocks.filter((block) => block.activity_date === date);
-                  const layout = dayLayout(dayBlocks);
-                  const ghost = sweep?.date === date ? sweep : draft && subject?.date === date ? subject : null;
+                  const sides = sidesOf(dayBlocks);
+                  const ghost = sweep?.date === date ? sweep : draft && subject?.date === date ? { ...subject, over: draft.over } : null;
+                  const aside = editing ? sides.has(editing) : draft?.over;
                   return (
                     <div
                       key={date}
@@ -1288,14 +1316,17 @@ export function TimelineEditor({
 
                       {dayBlocks.map((block) => {
                         const category = categoryMap.get(block.category_id);
-                        const position = layout.get(block.client_id) ?? { lane: 0, split: false };
+                        const side = sides.has(block);
                         const height = (block.end_minute - block.start_minute) / 60 * hour - 2;
                         const color = category?.color ?? "#64748b";
                         const name = block.title || category?.name || "Aktivitas";
                         const time = `${minuteLabel(block.start_minute)}–${minuteLabel(block.end_minute)}`;
                         const selected = editing?.client_id === block.client_id;
-                        const stacked = viewMode === "week" && height >= 34;
-                        const text = height < 8.5 ? "text-[0px]" : height < 13 ? "text-[10px] leading-none" : height < 20 ? "text-[11px] leading-[12px]" : "text-xs leading-4 py-0.5";
+                        const stacked = (side || viewMode === "week") && height >= 34;
+                        // The label keeps clear of an activity drawn over its right half.
+                        const labelEnd = block.start_minute + 24 / hour * 60;
+                        const narrow = !side && dayBlocks.some((other) => sides.has(other) && other.start_minute < Math.min(labelEnd, block.end_minute) && other.end_minute > block.start_minute);
+                        const text = height < 8.5 ? "text-[0px]" : height < 13 ? `grid content-center leading-none ${height < 11 ? "text-[9px]" : "text-[10px]"}` : height < 20 ? "text-[11px] leading-[12px]" : "text-xs leading-4 py-0.5";
                         return (
                           <div
                             key={block.client_id}
@@ -1304,20 +1335,21 @@ export function TimelineEditor({
                             role="button"
                             tabIndex={0}
                             aria-label={`${name}, ${time}`}
-                            className={`group absolute overflow-hidden rounded-md border border-black/10 px-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground dark:border-white/10 ${selected ? "z-30 outline-2 outline-offset-2 outline-foreground" : "z-10"} ${text}`}
+                            className={`group absolute overflow-hidden rounded-md border border-black/10 px-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground dark:border-white/10 ${selected ? `${side ? "z-30" : "z-[11]"} outline-2 outline-offset-2 outline-foreground` : side ? "z-[15]" : "z-10"} ${text}`}
                             style={{
                               top: at(block.start_minute, 1),
                               height: at(block.end_minute - block.start_minute, -2),
-                              left: position.split ? `calc(${position.lane * 50}% + 3px)` : "3px",
-                              width: position.split ? "calc(50% - 6px)" : "calc(100% - 6px)",
+                              left: side ? "55%" : "3px",
+                              right: "3px",
+                              ...(side ? { boxShadow: "0 0 0 2px var(--card)" } : {}),
+                              ...(narrow ? { paddingRight: "47%" } : {}),
                               backgroundColor: color,
                               color: textColor(color),
-                              ...(height < 13 ? { lineHeight: `${height - 2}px` } : {}),
                             }}
                             title={`${name} · ${time}`}
                           >
-                            <div className="truncate"><span className="font-semibold">{name}</span>{stacked ? null : <span className="ml-1.5 tabular-nums opacity-90">{time}</span>}</div>
-                            {stacked ? <div className="truncate text-[11px] leading-3 tabular-nums opacity-90">{time}</div> : null}
+                            <div className={height < 13 ? "whitespace-nowrap" : "truncate"}><span className="font-semibold">{name}</span>{stacked || side ? null : <span className="ml-1.5 tabular-nums opacity-90">{time}</span>}</div>
+                            {stacked && !(side && viewMode === "week") ? <div className="truncate text-[11px] leading-3 tabular-nums opacity-90">{time}</div> : null}
                             {height >= 74 && block.note ? <div className="mt-1 line-clamp-2 text-[11px] leading-3 opacity-80">{block.note}</div> : null}
                             {!compact && height >= 20 ? (["start", "end"] as const).map((edge) => (
                               <div key={edge} data-edge={edge} data-of={block.client_id} className={`absolute inset-x-1 h-1.5 cursor-ns-resize rounded-full bg-current opacity-0 pointer-coarse:hidden group-hover:opacity-70 ${edge === "start" ? "top-0" : "bottom-0"}`} />
@@ -1327,8 +1359,8 @@ export function TimelineEditor({
                       })}
 
                       {ghost ? (
-                        <div className="pointer-events-none absolute inset-x-[3px] z-20 overflow-hidden rounded-md border-2 border-dashed bg-emerald-500/15 text-emerald-950 dark:text-emerald-100 px-1.5 text-xs font-semibold leading-4 tabular-nums" style={{ borderColor: "var(--primary)", top: at(ghost.start), height: at(ghost.end - ghost.start) }}>
-                          {(ghost.end - ghost.start) / 60 * hour < 18 ? null : sweep || draft?.end != null ? `${minuteLabel(ghost.start)}–${minuteLabel(ghost.end)} · ${formatDuration(ghost.end - ghost.start)}` : `${minuteLabel(ghost.start)}–…`}
+                        <div className={`pointer-events-none absolute right-[3px] z-20 overflow-hidden whitespace-nowrap rounded-md border-2 border-dashed px-1.5 text-xs font-semibold leading-4 tabular-nums text-emerald-950 dark:text-emerald-100 ${ghost.over ? "left-[55%]" : "left-[3px] bg-emerald-500/15"}`} style={{ borderColor: "var(--primary)", ...(ghost.over ? { backgroundColor: "color-mix(in srgb, var(--primary) 22%, var(--card))" } : {}), top: at(ghost.start), height: at(ghost.end - ghost.start) }}>
+                          {(ghost.end - ghost.start) / 60 * hour < 18 ? null : ghost.over ? viewMode === "week" ? null : `${minuteLabel(ghost.start)}–${minuteLabel(ghost.end)}` : sweep || draft?.end != null ? `${minuteLabel(ghost.start)}–${minuteLabel(ghost.end)} · ${formatDuration(ghost.end - ghost.start)}` : `${minuteLabel(ghost.start)}–…`}
                         </div>
                       ) : null}
 
@@ -1337,8 +1369,8 @@ export function TimelineEditor({
                           key={edge}
                           data-edge={edge}
                           data-of={editing?.client_id ?? "draft"}
-                          className={`absolute z-[35] grid h-[34px] -translate-x-1/2 -translate-y-1/2 cursor-ns-resize touch-none place-items-center ${viewMode === "week" ? "w-10" : "w-[70px]"} ${edge === "start" ? "left-[65%]" : "left-[88%]"}`}
-                          style={{ top: at(edge === "start" ? subject.start : subject.end) }}
+                          className={`absolute z-[35] grid h-[34px] -translate-x-1/2 -translate-y-1/2 cursor-ns-resize touch-none place-items-center ${viewMode === "week" ? "w-10" : "w-[70px]"}`}
+                          style={{ top: at(edge === "start" ? subject.start : subject.end), left: aside ? (edge === "start" ? "90%" : "66%") : edge === "start" ? "65%" : "88%" }}
                         >
                           <span className={`h-3.5 rounded-full border-[3px] bg-foreground ${viewMode === "week" ? "w-8" : "w-[46px]"}`} style={{ borderColor: "var(--card)" }} />
                         </div>
@@ -1361,6 +1393,7 @@ export function TimelineEditor({
           habits={habits}
           now={draft ? nowOn(draft.date) : undefined}
           canUndo={undoSteps.length > 0}
+          canAlongside={alongside !== null}
           revision={revision}
           onStep={step}
           onLength={setLength}

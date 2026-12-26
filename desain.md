@@ -248,8 +248,21 @@ Disetujui 26 Desember 2026, tanpa perubahan database. Ini mengganti baris katego
 - **Empat cara mengatur waktu:** tarik kotak baru, tarik di area kosong, tombol durasi, dan tombol ±15 menit.
 - **Durasi "Biasa":** nilai tengah durasi kategori itu selama 60 hari terakhir, atau 1 jam kalau belum ada data.
 - **Batas bersama:** menggeser batas dua aktivitas yang menempel mengubah keduanya. Di celah, batas berhenti di aktivitas berikutnya.
-- **Detail:** judul, tanggal, jam persis, catatan, lanjut besok, bersamaan, dan gandakan.
+- **Detail:** judul, tanggal, jam persis, catatan, lanjut besok, dan gandakan.
 - **Tempat popup:** di bawah pada HP, di samping kolom hari pada tampilan minggu, dan di kanan pada tampilan hari atau HP yang direbahkan.
 - **Urungkan:** sampai 50 langkah, dan tidak menghapus isian dari perangkat lain.
 
 Pilihan yang ditolak: Kuas (mudah meleset di HP) dan Pola (perkiraan bisa tersimpan sebagai fakta).
+
+### Dua kegiatan di satu waktu
+
+Disetujui 26 Desember 2026, tanpa perubahan database.
+
+- **Baris tindakan:** Sambil, Pecah dua, Detail, dan Hapus menjadi baris abu-abu berikon di dasar popup, supaya tidak mirip tombol kategori.
+- **Menabrak dari jam kosong:** kotak baru boleh ditarik melewati kegiatan lain. Kotaknya pindah ke samping dan popup bertanya "Sambil apa?". Ditarik kembali, ia menjadi kegiatan biasa.
+- **Cara lain:** di HP, tarik langsung di atas kegiatan (tahan dulu untuk memindahkan). Di semua perangkat, tombol Sambil.
+- **Batas menahan** sekitar 15 menit, supaya menempelkan dua kegiatan tetap mudah.
+- **Kegiatan lain tidak berubah.** Memperpanjang kegiatan yang tampil di samping tidak menggeser yang lain. Paling banyak dua kegiatan di jam yang sama.
+- **Yang tampil di samping** dihitung dari isinya karena database tidak menyimpannya: kategori Distraksi dulu, lalu yang jumlahnya lebih sedikit, lalu yang lebih pendek.
+
+Pilihan yang ditolak: Sisipkan dan Menyela, yang mengurung kegiatan kedua di dalam satu kegiatan.
