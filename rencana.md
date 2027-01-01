@@ -69,3 +69,12 @@ Acuan: bagian terakhir di [desain.md](desain.md). Rilis disetujui 26 Desember 20
 - [x] 3. Tarikan yang menabrak dan kotak samping di `src/components/timeline-editor.tsx`.
 - [x] 4. Tes, lint, build, lalu periksa di browser pada HP, tablet, dan laptop.
 - [x] 5. Disetujui pengguna, lalu rilis. Belum dicoba di HP sungguhan.
+
+# Rencana kerja: aplikasi Android
+
+- [x] 1. Identitas aplikasi di situs: manifest, ikon, dan `assetlinks.json`.
+- [x] 2. Proyek `android/`, skrip `scripts/rilis-android.sh`, dan folder `rilis-android/`.
+- [x] 3. Skill per tugas di `.claude/skills/`: arsitek, tampilan, keamanan, uji, rilis.
+- [x] 4. APK 1.0.0 dibangun, ditandatangani, dan diperiksa isinya.
+- [x] 5. Disetujui pengguna, lalu rilis situs.
+- [ ] 6. Coba di HP sungguhan.

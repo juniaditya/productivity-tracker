@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="latar_terang">#F9FAFB</color>
+    <color name="latar_gelap">#07090D</color>
+    <color name="latar">@color/latar_terang</color>
+    <color name="merek">#00AE7D</color>
+</resources>

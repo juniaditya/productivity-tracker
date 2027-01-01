@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Focus Ledger</string>
+    <string name="host" translatable="false">productivity-tracker-mu-eight.vercel.app</string>
+    <string name="situs" translatable="false">https://productivity-tracker-mu-eight.vercel.app/</string>
+    <string name="berkas" translatable="false">app.focusledger.mobile.berkas</string>
+    <string name="isi_timeline">Isi Timeline</string>
+    <string name="habits">Habits</string>
+    <string name="asset_statements" translatable="false">[{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://productivity-tracker-mu-eight.vercel.app\"}}]</string>
+</resources>

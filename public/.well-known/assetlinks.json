@@ -1,0 +1,10 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "app.focusledger.mobile",
+      "sha256_cert_fingerprints": ["28:32:95:30:BB:7B:65:AC:7A:BB:32:8F:A9:62:26:CE:50:EE:AF:96:23:02:52:98:C6:47:E2:98:A9:5C:0A:21"]
+    }
+  }
+]

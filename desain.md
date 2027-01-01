@@ -266,3 +266,14 @@ Disetujui 26 Desember 2026, tanpa perubahan database.
 - **Yang tampil di samping** dihitung dari isinya karena database tidak menyimpannya: kategori Distraksi dulu, lalu yang jumlahnya lebih sedikit, lalu yang lebih pendek.
 
 Pilihan yang ditolak: Sisipkan dan Menyela, yang mengurung kegiatan kedua di dalam satu kegiatan.
+
+## Aplikasi Android
+
+Dibuat 1 Januari 2027, tanpa perubahan database.
+
+- **Bentuk:** cangkang Trusted Web Activity di `android/` yang membuka situs satu layar penuh. Website tetap ada, dan di laptop bisa dipasang dari Chrome atau Edge.
+- **Pembaruan:** perubahan situs langsung muncul di aplikasi. APK baru hanya untuk perubahan cangkang, satu folder per versi di `rilis-android/`.
+- **Bukti kepemilikan:** `public/.well-known/assetlinks.json` berisi sidik jari kunci. Berkas itu dan `manifest.webmanifest` terbuka tanpa login.
+- **Kunci tanda tangan** disimpan pengguna, tidak di repo.
+
+Pilihan yang ditolak: `.exe` (tidak jalan di Android) dan menulis ulang aplikasi dengan Kotlin atau React Native (dua aplikasi yang harus dirawat untuk isi yang sama).

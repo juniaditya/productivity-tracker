@@ -1151,11 +1151,12 @@ export function TimelineEditor({
     if (alongside) setPopup({ mode: "new", draft: alongside });
   }
 
-  const headerYear = selectedDate.slice(0, 4) === todayKey.slice(0, 4) ? undefined : "numeric";
+  // Shorter on a phone, also without the weekday below: otherwise the buttons move to a second row.
+  const headerYear = selectedDate.slice(0, 4) === todayKey.slice(0, 4) ? undefined : compact ? "2-digit" : "numeric";
   const headerLabel =
     viewMode === "week"
       ? `${shortDate(rangeStart, rangeStart.slice(0, 7) === rangeEnd.slice(0, 7) ? { month: undefined } : {})} – ${shortDate(rangeEnd, { year: headerYear })}`
-      : shortDate(selectedDate, { weekday: "short", year: headerYear });
+      : shortDate(selectedDate, { weekday: compact && headerYear ? undefined : "short", year: headerYear });
   const dayIsEmpty = !loading && !open && !sweep && !blocks.some((block) => block.activity_date === selectedDate);
   const navButton = "grid size-11 shrink-0 place-items-center rounded-lg border border-border hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:size-9";
   const gutter = `${compact ? 48 : 64}px`;
