@@ -1,3 +1,5 @@
+import { shiftDateKey } from "./date.ts";
+
 export type DayBlock = {
   start_minute: number;
   end_minute: number;
@@ -7,20 +9,24 @@ export type DayBlock = {
 };
 
 type Slot = Pick<DayBlock, "start_minute" | "end_minute">;
+/** Minutes count from midnight of one day; 1440 and up is the next day, below 0 the previous one. */
+type Room = { from: number; to: number };
+type Dated = Slot & { activity_date: string; category_id: string; title?: string | null; note?: string | null };
+
+const DAY: Room = { from: 0, to: 1440 };
 
 const STEP = 15;
 const NEAR = 180;
 
-/** At most two activities may share a 15-minute slot. All blocks belong to one day. */
+/** At most two activities may share a 15-minute slot. All blocks count from the same midnight. */
 export function fits(blocks: Slot[]) {
   return blocks.every(({ start_minute: minute }) =>
     blocks.filter((block) => block.start_minute <= minute && block.end_minute > minute).length <= 2);
 }
 
 /** The empty stretch around a minute, or null when an activity already covers it. */
-export function roomAt(blocks: Slot[], minute: number) {
-  let from = 0;
-  let to = 1440;
+export function roomAt(blocks: Slot[], minute: number, limits = DAY) {
+  let { from, to } = limits;
   for (const block of blocks) {
     if (block.end_minute <= minute) from = Math.max(from, block.end_minute);
     else if (block.start_minute > minute) to = Math.min(to, block.start_minute);
@@ -30,12 +36,12 @@ export function roomAt(blocks: Slot[], minute: number) {
 }
 
 /** The stretch around a minute where one more activity still fits, or null when two already run. */
-export function sharedRoomAt(blocks: Slot[], minute: number) {
+export function sharedRoomAt(blocks: Slot[], minute: number, limits = DAY) {
   const pairs = blocks.flatMap((a, index) => blocks.slice(index + 1).map((b) => ({
     start_minute: Math.max(a.start_minute, b.start_minute),
     end_minute: Math.min(a.end_minute, b.end_minute),
   })));
-  return roomAt(pairs.filter((pair) => pair.start_minute < pair.end_minute), minute);
+  return roomAt(pairs.filter((pair) => pair.start_minute < pair.end_minute), minute, limits);
 }
 
 /**
@@ -43,13 +49,13 @@ export function sharedRoomAt(blocks: Slot[], minute: number) {
  * `anchor` is a minute the new activity already covers. `over` tells that it now shares time;
  * `from` and `to` are how far it can grow without a change of that.
  */
-export function placeDraft(blocks: Slot[], anchor: number, from: number, to: number) {
-  const limit = sharedRoomAt(blocks, anchor);
+export function placeDraft(blocks: Slot[], anchor: number, from: number, to: number, limits = DAY) {
+  const limit = sharedRoomAt(blocks, anchor, limits);
   if (!limit) return null;
   const start = Math.max(limit.from, from);
   const end = Math.min(limit.to, to);
   const over = blocks.some((block) => block.start_minute < end && block.end_minute > start);
-  return { start, end, over, ...(over ? limit : roomAt(blocks, start) ?? limit) };
+  return { start, end, over, ...(over ? limit : roomAt(blocks, start, limits) ?? limit) };
 }
 
 /**
@@ -87,8 +93,8 @@ export function sideBlocks<T extends Slot>(day: T[], distracting: (block: T) => 
  * Where a new activity starts after a tap: right after the previous one when that is within
  * three hours or the whole gap is that short, otherwise the tapped half hour.
  */
-export function draftAt(blocks: Slot[], minute: number) {
-  const room = roomAt(blocks, minute);
+export function draftAt(blocks: Slot[], minute: number, limits = DAY) {
+  const room = roomAt(blocks, minute, limits);
   if (!room) return null;
   const near = room.to - room.from <= NEAR || minute - room.from <= NEAR;
   return { ...room, start: near ? room.from : Math.floor(minute / 30) * 30 };
@@ -111,7 +117,7 @@ export function nextFree(blocks: Slot[], after: number) {
  * stays closed; across a gap the edge stops at the next activity. Activities in `sides` run
  * beside the others: they never push anything, and nothing pushes them.
  */
-export function resizeEdge<T extends Slot>(day: T[], target: T, edge: "start" | "end", minute: number, sides = new Set<T>()): T[] {
+export function resizeEdge<T extends Slot>(day: T[], target: T, edge: "start" | "end", minute: number, sides = new Set<T>(), limits = DAY): T[] {
   const beside = sides.has(target);
   const others = day.filter((block) => block !== target && sides.has(block) === beside);
   let at: number;
@@ -120,15 +126,15 @@ export function resizeEdge<T extends Slot>(day: T[], target: T, edge: "start" | 
     const after = others.filter((block) => block.start_minute >= target.end_minute);
     joined = beside ? [] : after.filter((block) => block.start_minute === target.end_minute);
     const limit = joined.length
-      ? Math.min(...joined.map((block) => block.end_minute - STEP))
-      : Math.min(1440, ...after.map((block) => block.start_minute));
+      ? Math.min(limits.to, ...joined.map((block) => block.end_minute - STEP))
+      : Math.min(limits.to, ...after.map((block) => block.start_minute));
     at = Math.max(target.start_minute + STEP, Math.min(limit, minute));
   } else {
     const before = others.filter((block) => block.end_minute <= target.start_minute);
     joined = beside ? [] : before.filter((block) => block.end_minute === target.start_minute);
     const limit = joined.length
-      ? Math.max(...joined.map((block) => block.start_minute + STEP))
-      : Math.max(0, ...before.map((block) => block.end_minute));
+      ? Math.max(limits.from, ...joined.map((block) => block.start_minute + STEP))
+      : Math.max(limits.from, ...before.map((block) => block.end_minute));
     at = Math.min(target.end_minute - STEP, Math.max(limit, minute));
   }
   const next = day.map((block) => {
@@ -137,6 +143,48 @@ export function resizeEdge<T extends Slot>(day: T[], target: T, edge: "start" | 
     return block;
   });
   return fits(next) ? next : day;
+}
+
+/** As the database stores it: an activity past midnight becomes two blocks, one per day. */
+export function splitNights<T extends Dated>(blocks: T[]): T[] {
+  return blocks.flatMap((block) => (block.end_minute <= 1440 ? [block] : [
+    { ...block, end_minute: 1440 },
+    { ...block, activity_date: shiftDateKey(block.activity_date, 1), start_minute: 0, end_minute: block.end_minute - 1440 },
+  ]));
+}
+
+/**
+ * The reverse of `splitNights`: a block up to midnight and an equal one that starts the next day
+ * are one activity. `may` can refuse a pair. A block of a whole day never ends a night.
+ */
+export function joinNights<T extends Dated>(rows: T[], may: (tonight: T, tomorrow: T) => boolean = () => true): T[] {
+  const same = (block: T, date: string) => JSON.stringify([date, block.category_id, block.title ?? null, block.note ?? null]);
+  const mornings = new Map<string, T[]>();
+  for (const row of rows) {
+    if (row.start_minute !== 0 || row.end_minute >= 1440) continue;
+    const key = same(row, row.activity_date);
+    mornings.set(key, [...mornings.get(key) ?? [], row]);
+  }
+  const used = new Set<T>();
+  const joined = rows.map((row) => {
+    if (row.end_minute !== 1440) return row;
+    const morning = mornings.get(same(row, shiftDateKey(row.activity_date, 1)))?.find((other) => !used.has(other) && may(row, other));
+    if (!morning) return row;
+    used.add(morning);
+    return { ...row, end_minute: 1440 + morning.end_minute };
+  });
+  return rows.flatMap((row, index) => (used.has(row) ? [] : [joined[index]]));
+}
+
+/** Gives an activity to the day it starts on. */
+export function settle<T extends Slot & { activity_date: string }>(block: T): T {
+  const days = Math.floor(block.start_minute / 1440);
+  return days ? {
+    ...block,
+    activity_date: shiftDateKey(block.activity_date, days),
+    start_minute: block.start_minute - days * 1440,
+    end_minute: block.end_minute - days * 1440,
+  } : block;
 }
 
 /** Per category: how often it was used and its median length, from recent activities. */

@@ -70,6 +70,14 @@ Acuan: bagian terakhir di [desain.md](desain.md). Rilis disetujui 26 Desember 20
 - [x] 4. Tes, lint, build, lalu periksa di browser pada HP, tablet, dan laptop.
 - [x] 5. Disetujui pengguna, lalu rilis. Belum dicoba di HP sungguhan.
 
+## Popup "Bilah" dan kegiatan lewat tengah malam
+
+- [x] 1. Aturan di `src/lib/timeline.ts` (`splitNights`, `joinNights`, `settle`, batas dua hari) dan `src/lib/category-icon.ts`, dengan tes.
+- [x] 2. Popup baru di `src/components/timeline-popup.tsx`.
+- [x] 3. Kalender yang menyambung ke hari besok di `src/components/timeline-editor.tsx`.
+- [x] 4. Tes, lint, build, lalu periksa di browser pada HP, tablet, dan laptop.
+- [x] 5. Disetujui pengguna, lalu rilis. Belum dicoba di HP sungguhan.
+
 # Rencana kerja: aplikasi Android
 
 - [x] 1. Identitas aplikasi di situs: manifest, ikon, dan `assetlinks.json`.

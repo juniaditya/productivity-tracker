@@ -19,14 +19,15 @@ export default async function TimelinePage() {
     supabase
       .from("time_blocks")
       .select("id,activity_date,start_minute,end_minute,category_id,title,note,source")
-      .gte("activity_date", range.start)
-      .lte("activity_date", range.end)
+      // One day more on each side: an activity past midnight is stored on both days.
+      .gte("activity_date", shiftDateKey(range.start, -1))
+      .lte("activity_date", shiftDateKey(range.end, 1))
       .order("activity_date")
       .order("start_minute"),
     // Only for the usual length and order of categories: without it every category takes an hour.
     supabase
       .from("time_blocks")
-      .select("category_id,start_minute,end_minute")
+      .select("activity_date,category_id,start_minute,end_minute,title")
       .gte("activity_date", shiftDateKey(today, -60))
       .order("activity_date", { ascending: false })
       .limit(1000),

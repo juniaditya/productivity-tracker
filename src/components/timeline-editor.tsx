@@ -22,7 +22,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { type Draft, draftEnd, TimelinePopup } from "@/components/timeline-popup";
+import { type Draft, draftEnd, endLabel, TimelinePopup } from "@/components/timeline-popup";
 import {
   dateKeyInTimeZone,
   formatDateKey,
@@ -31,11 +31,12 @@ import {
 } from "@/lib/date";
 import { formatDuration, minuteLabel, textColor } from "@/lib/format";
 import { createClient } from "@/lib/supabase/client";
-import { categoryHabits, type DayBlock, draftAt, fits, mergeDay, nextFree, placeDraft, resizeEdge, roomAt, sameBlocks, sharedRoomAt, sideBlocks } from "@/lib/timeline";
+import { categoryHabits, type DayBlock, draftAt, fits, joinNights, mergeDay, nextFree, placeDraft, resizeEdge, roomAt, sameBlocks, settle, sharedRoomAt, sideBlocks, splitNights } from "@/lib/timeline";
 import type { Category, TimeBlock } from "@/lib/types";
 
 type ViewMode = "week" | "day";
 
+/** On the screen an activity past midnight is one block that ends after minute 1440. */
 type CalendarBlock = TimeBlock & {
   client_id: string;
 };
@@ -47,20 +48,26 @@ type UndoStep = { before: CalendarBlock[]; ids: string[]; popup: Popup | null; t
 
 type Sweep = { date: string; start: number; end: number; over: boolean };
 
-/** `swept` and `latest` hold the last position: on release the screen may not have caught up yet. */
+/**
+ * `swept` and `latest` hold the last position: on release the screen may not have caught up yet.
+ * `minute` is where it started on the calendar, `extra` what was added by holding it below the week.
+ */
 type Gesture = {
   pointerId: number;
   touch: boolean;
   date: string;
   startX: number;
   startY: number;
+  x: number;
   y: number;
+  minute: number;
+  extra: number;
   moved: boolean;
 } & (
   /** `room` is the empty stretch it started in, or null when it started on an activity. */
   | { kind: "empty"; anchor: number; room: { from: number; to: number } | null; swept?: Sweep }
   | { kind: "block"; anchor: number; original: CalendarBlock; moving: boolean }
-  | { kind: "edge"; edge: "start" | "end"; id: string; day: CalendarBlock[] }
+  | { kind: "edge"; edge: "start" | "end"; id: string; day: CalendarBlock[]; originals: CalendarBlock[] }
   | { kind: "draft-edge"; edge: "start" | "end"; before: Draft; latest: Draft; popup: Popup | null }
 );
 
@@ -81,12 +88,16 @@ type Props = {
   timezone: string;
   initialCategories: Category[];
   initialBlocks: TimeBlock[];
-  recentBlocks: Array<Pick<TimeBlock, "category_id" | "start_minute" | "end_minute">>;
+  recentBlocks: Array<Pick<TimeBlock, "activity_date" | "category_id" | "start_minute" | "end_minute" | "title">>;
 };
 
 /** Height of an hour while an activity is open on a phone; otherwise the whole day fits the screen. */
 const ZOOM_HOUR = 66;
+/** A long activity, such as a night's sleep, zooms in less so that all of it stays in view. */
+const ZOOM_HOUR_LONG = 44;
 const MIN_HOUR = 12;
+/** An activity ends the next day at the latest: it is stored as at most two blocks. */
+const LAST_END = 2865;
 const PAD = 10;
 const SNAP = 15;
 /** How far a drag must pass a neighbour before it runs over it, so that touching it stays easy. */
@@ -107,49 +118,52 @@ function makeClientId(block?: TimeBlock) {
 }
 
 function hydrateBlocks(blocks: TimeBlock[]): CalendarBlock[] {
-  return blocks.map((block) => ({
+  return joinNights(blocks).map((block) => ({
     ...block,
     title: block.title ?? null,
     client_id: makeClientId(block),
   }));
 }
 
-function snapMinute(value: number) {
-  return Math.max(0, Math.min(1440, Math.round(value / SNAP) * SNAP));
-}
-
-function snapDelta(value: number) {
-  return Math.round(value / SNAP) * SNAP;
-}
-
-function clampBlockStart(value: number, duration: number) {
-  return Math.max(0, Math.min(1440 - duration, snapMinute(value)));
-}
+const snapMinute = (value: number) => Math.round(value / SNAP) * SNAP;
+const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
+/** Days from one date to another. */
+const daysFrom = (from: string, to: string) => Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
+/** The dates read for a week: a day more on each side, for activities past midnight. */
+const loadedDates = (start: string) => Array.from({ length: 9 }, (_, index) => shiftDateKey(start, index - 1));
+/** The dates an activity is on. */
+const datesOf = (block: CalendarBlock) => (block.end_minute > 1440 ? [block.activity_date, shiftDateKey(block.activity_date, 1)] : [block.activity_date]);
 
 /** Read from the screen, so it also holds while the calendar is zooming. */
-function minuteAt(clientY: number, grid: HTMLElement) {
+function minuteAt(clientY: number, grid: HTMLElement, length: number) {
   const rect = grid.getBoundingClientRect();
-  return ((clientY - rect.top) / rect.height) * 1440;
+  return ((clientY - rect.top) / rect.height) * length;
 }
 
 /** A length on the calendar. `--hour` changes while the calendar zooms. */
 const at = (minute: number, extra = 0) => `calc(var(--hour, 28px) * ${minute / 60} + ${extra}px)`;
 
-function gapsBetween(blocks: CalendarBlock[]) {
+function gapsBetween(blocks: Array<{ start: number; end: number }>) {
   const gaps: Array<{ from: number; to: number }> = [];
   let covered: number | null = null;
-  for (const block of [...blocks].sort((a, b) => a.start_minute - b.start_minute)) {
-    if (covered !== null && block.start_minute > covered) gaps.push({ from: covered, to: block.start_minute });
-    covered = Math.max(covered ?? 0, block.end_minute);
+  for (const block of [...blocks].sort((a, b) => a.start - b.start)) {
+    if (covered !== null && block.start > covered) gaps.push({ from: covered, to: block.start });
+    covered = Math.max(covered ?? 0, block.end);
   }
   return gaps;
 }
 
+/** The activities around a day, with minutes that count from its midnight. */
+function lineOf(blocks: CalendarBlock[], date: string, exceptId?: string): CalendarBlock[] {
+  return blocks.flatMap((block) => {
+    const days = daysFrom(date, block.activity_date);
+    if (Math.abs(days) > 1 || block.client_id === exceptId) return [];
+    return [days ? { ...block, activity_date: date, start_minute: block.start_minute + days * 1440, end_minute: block.end_minute + days * 1440 } : block];
+  });
+}
+
 function canPlace(candidate: CalendarBlock, blocks: CalendarBlock[]) {
-  return fits([
-    ...blocks.filter((block) => block.client_id !== candidate.client_id && block.activity_date === candidate.activity_date),
-    candidate,
-  ]);
+  return fits([...lineOf(blocks, candidate.activity_date, candidate.client_id), candidate]);
 }
 
 function shortDate(dateKey: string, options: Intl.DateTimeFormatOptions = {}) {
@@ -237,7 +251,7 @@ export function TimelineEditor({
   const [sweep, setSweep] = useState<Sweep | null>(null);
   const [undoSteps, setUndoSteps] = useState<UndoStep[]>([]);
   const [revision, setRevision] = useState(0);
-  const habits = useMemo(() => categoryHabits(recentBlocks), [recentBlocks]);
+  const habits = useMemo(() => categoryHabits(joinNights(recentBlocks)), [recentBlocks]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
@@ -247,8 +261,7 @@ export function TimelineEditor({
   const dateVersionsRef = useRef<Record<string, number>>({});
   // What the server held for each day when this device last read or wrote it.
   const [initialServerDays] = useState(() => Object.fromEntries(
-    Array.from({ length: 7 }, (_, index) => shiftDateKey(initialRangeStart, index))
-      .map((date) => [date, byDate(initialBlocks, date).map(normalize)]),
+    loadedDates(initialRangeStart).map((date) => [date, byDate(initialBlocks, date).map(normalize)]),
   ));
   const serverDaysRef = useRef<Record<string, DayBlock[]>>(initialServerDays);
   // Saves without a confirmed answer: the server may hold them even though we saw a failure.
@@ -265,6 +278,9 @@ export function TimelineEditor({
   const hourRef = useRef(0);
   const zoomFrameRef = useRef(0);
   const backGuardRef = useRef(false);
+  // The day to return to when the popup closes, and how far the calendar moves with the shown day.
+  const homeRef = useRef<string | null>(null);
+  const shiftRef = useRef(0);
   const [viewHeight, setViewHeight] = useState(0);
   const [popupHeight, setPopupHeight] = useState(0);
   const [, setClockTick] = useState(0);
@@ -275,7 +291,8 @@ export function TimelineEditor({
   const visibleDates = viewMode === "week" ? weekDates : [selectedDate];
   const todayKey = dateKeyInTimeZone(new Date(), timezone);
   const currentMinute = getCurrentMinute(timezone);
-  const visibleBlocks = blocks.filter((block) => visibleDates.includes(block.activity_date));
+  // A single day runs on into the next one; in a week the next column does that.
+  const length = viewMode === "day" ? 2880 : 1440;
   const editing = popup?.mode === "edit" ? blocks.find((block) => block.client_id === popup.id) ?? null : null;
   const draft = popup?.mode === "new" ? popup.draft : null;
   const open = Boolean(editing || draft);
@@ -288,7 +305,8 @@ export function TimelineEditor({
   const fitHour = Math.max(MIN_HOUR, (viewHeight - 2 * PAD) / 24);
   const scrolls = viewHeight > 0 && fitHour === MIN_HOUR;
   const zoomed = compact && open;
-  const hour = zoomed ? ZOOM_HOUR : fitHour;
+  const longHour = subject ? (viewHeight - popupHeight - 80) / ((subject.end - subject.start) / 60) : ZOOM_HOUR;
+  const hour = zoomed ? clamp(longHour, ZOOM_HOUR_LONG, ZOOM_HOUR) : fitHour;
 
   useEffect(() => {
     const narrow = window.matchMedia("(max-width: 767px)");
@@ -346,9 +364,16 @@ export function TimelineEditor({
 
   useEffect(() => () => cancelAnimationFrame(zoomFrameRef.current), []);
 
+  const subjectDate = subject?.date;
   const subjectStart = subject?.start;
   const subjectEnd = subject?.end;
-  const subjectDate = subject?.date;
+  const subjectNight = Boolean(subject && subject.end > 1440);
+
+  // When the calendar moves on to the next or previous day, what is on the screen stays where it is.
+  useLayoutEffect(() => {
+    if (shiftRef.current && scrollRef.current) scrollRef.current.scrollTop -= shiftRef.current * 24 * hourRef.current;
+    shiftRef.current = 0;
+  }, [selectedDate]);
 
   // Fits the day, or on a phone zooms in and keeps the open activity above the popup.
   const aim = useEffectEvent(() => {
@@ -356,13 +381,14 @@ export function TimelineEditor({
     const content = contentRef.current;
     if (!scroller || !content || !viewHeight) return;
     const cover = zoomed && popupRef.current
-      ? Math.max(0, scroller.getBoundingClientRect().bottom - (window.innerHeight - popupRef.current.offsetHeight))
+      ? Math.max(0, scroller.getBoundingClientRect().bottom - popupRef.current.offsetTop)
       : 0;
     content.style.paddingBottom = `${PAD + cover}px`;
-    if (gestureRef.current?.kind === "edge" || gestureRef.current?.kind === "draft-edge") return;
+    if (gestureRef.current) return;
     if (!zoomed || subjectStart === undefined || subjectEnd === undefined) {
       const first = !hourRef.current;
-      zoomTo(hour, !scrolls ? 0 : first ? Math.max(0, currentMinute / 60 * hour - viewHeight / 2) : scroller.scrollTop);
+      const beyond = subjectNight && viewMode === "day" ? PAD + subjectEnd! / 60 * hour - viewHeight + 24 : 0;
+      zoomTo(hour, !scrolls ? Math.max(0, beyond) : first ? Math.max(0, currentMinute / 60 * hour - viewHeight / 2) : scroller.scrollTop);
       return;
     }
     const room = viewHeight - cover;
@@ -371,10 +397,10 @@ export function TimelineEditor({
     const now = scroller.scrollTop;
     if (hourRef.current === hour && bottom - now <= room - 48 && (top >= now + 8 || bottom - top > room - 96)) return;
     const next = bottom - top < room - 96 ? (top + bottom - room) / 2 : bottom - room + 48;
-    zoomTo(hour, Math.max(0, Math.min(2 * PAD + 24 * hour - room, next)));
+    zoomTo(hour, Math.max(0, Math.min(2 * PAD + length / 60 * hour - room, next)));
   });
 
-  useLayoutEffect(() => { aim(); }, [hour, viewHeight, popupKey, popupHeight, subjectStart, subjectEnd, revision]);
+  useLayoutEffect(() => { aim(); }, [hour, viewHeight, popupKey, popupHeight, selectedDate, subjectStart, subjectEnd, revision]);
 
   const beside = open && !compact && viewMode === "week";
   const placePopup = useEffectEvent(() => {
@@ -382,16 +408,20 @@ export function TimelineEditor({
     const grid = timelineGridRef.current?.getBoundingClientRect();
     if (!panel || !grid || !beside || subjectDate === undefined || subjectStart === undefined) return;
     const column = grid.width / 7;
-    const left = grid.left + visibleDates.indexOf(subjectDate) * column;
-    const right = left + column + 10;
-    const x = right + panel.offsetWidth + 8 <= window.innerWidth ? right : left - panel.offsetWidth - 10;
+    // A night seen from its second day, when the first is in the week before.
+    const index = Math.max(0, visibleDates.indexOf(subjectDate));
+    const left = grid.left + index * column;
+    const right = left + column * (subjectNight && index < 6 ? 2 : 1) + 10;
+    const before = left - panel.offsetWidth - 10;
+    // In the evening the next column stays free, to drag on into tomorrow.
+    const x = (subjectStart >= 1080 && before >= 8) || right + panel.offsetWidth + 8 > window.innerWidth ? before : right;
     const y = grid.top + subjectStart / 1440 * grid.height - 40;
     panel.style.left = `${Math.max(8, Math.min(window.innerWidth - panel.offsetWidth - 8, x))}px`;
     panel.style.top = `${Math.max(8, Math.min(window.innerHeight - panel.offsetHeight - 8, y))}px`;
   });
 
   // Placed once per activity and day, so its buttons do not run away while the time is adjusted.
-  useLayoutEffect(() => { placePopup(); }, [beside, popupKey, subjectDate, popupHeight, viewHeight]);
+  useLayoutEffect(() => { placePopup(); }, [beside, popupKey, subjectDate, subjectNight, popupHeight, viewHeight]);
 
   const onOpened = useEffectEvent(() => {
     if (!popupRef.current?.contains(document.activeElement)) openerRef.current = document.activeElement;
@@ -454,6 +484,7 @@ export function TimelineEditor({
 
   function setView(mode: ViewMode) {
     viewTouched.current = true;
+    homeRef.current = null;
     setViewMode(mode);
   }
 
@@ -493,7 +524,7 @@ export function TimelineEditor({
   /** Blocks without the drag in progress: a half-finished position is never saved. */
   function settledBlocks() {
     const gesture = gestureRef.current;
-    const originals = gesture?.kind === "edge" ? gesture.day : gesture?.kind === "block" ? [gesture.original] : [];
+    const originals = gesture?.kind === "edge" ? gesture.originals : gesture?.kind === "block" ? [gesture.original] : [];
     if (!originals.length) return blocksRef.current;
     const byId = new Map(originals.map((block) => [block.client_id, block]));
     return blocksRef.current.map((block) => byId.get(block.client_id) ?? block);
@@ -508,7 +539,7 @@ export function TimelineEditor({
     const after = next.filter((block) => !same(block, was.get(block.client_id)));
     replaceBlocks(next);
     if (!before.length && !after.length) return;
-    markDatesDirty(...new Set([...before, ...after].map((block) => block.activity_date)));
+    markDatesDirty(...new Set([...before, ...after].flatMap(datesOf)));
     setUndoSteps((steps) => tag && steps.at(-1)?.tag === tag
       ? steps
       : [...steps.slice(-49), { before, ids: [...before, ...after].map((block) => block.client_id), popup, tag }]);
@@ -519,8 +550,8 @@ export function TimelineEditor({
     const step = undoSteps.at(-1);
     if (!step) return;
     const next = [...blocksRef.current.filter((block) => !step.ids.includes(block.client_id)), ...step.before];
-    const dates = new Set([...step.before, ...blocksRef.current.filter((block) => step.ids.includes(block.client_id))].map((block) => block.activity_date));
-    if ([...dates].some((date) => !fits(byDate(next, date)))) {
+    const dates = new Set([...step.before, ...blocksRef.current.filter((block) => step.ids.includes(block.client_id))].flatMap(datesOf));
+    if ([...dates].some((date) => !fits(lineOf(next, date)))) {
       setNotice({ text: TOO_MANY, error: true });
       return;
     }
@@ -531,15 +562,16 @@ export function TimelineEditor({
     setRevision((value) => value + 1);
     // A closed popup stays closed; an open one returns to what it showed before the step.
     const back = popup && (step.popup ?? popup);
-    if (back?.mode === "edit" && !next.some((block) => block.client_id === back.id)) setPopup(null);
-    else setPopup(back);
+    const shown = back?.mode === "edit" ? next.find((block) => block.client_id === back.id) : undefined;
+    if (!back || (back.mode === "edit" && !shown)) return endPopup();
+    showDay(back.mode === "new" ? back.draft.date : shown!.activity_date);
+    setPopup(back);
   }
 
   function serializeDate(date: string): SavePayloadDay {
     return {
       activity_date: date,
-      blocks: settledBlocks()
-        .filter((block) => block.activity_date === date)
+      blocks: byDate(splitNights(settledBlocks()), date)
         .sort((a, b) => a.start_minute - b.start_minute || a.end_minute - b.end_minute)
         .map(normalize),
     };
@@ -550,7 +582,7 @@ export function TimelineEditor({
     const server = rows.map(normalize);
     const attempt = attemptsRef.current[date];
     const base = attempt && sameBlocks(attempt, server) ? server : serverDaysRef.current[date] ?? [];
-    const local = settledBlocks()
+    const local = splitNights(settledBlocks())
       .filter((block) => block.activity_date === date)
       .map((block) => ({ ...normalize(block), client_id: block.client_id }));
     const { kept, incoming } = mergeDay(base, server, local);
@@ -559,11 +591,14 @@ export function TimelineEditor({
         throw new ConflictError(`${shortDate(date)} berubah di perangkat lain. Muat ulang`);
       }
       const keptIds = new Set(kept.map((block) => block.client_id));
-      const localIds = new Set(local.map((block) => block.client_id));
-      mutateBlocks((current) => [
-        ...current.filter((block) => !localIds.has(block.client_id) || keptIds.has(block.client_id)),
-        ...hydrateBlocks(incoming.map((block) => ({ ...block, activity_date: date, source: "manual" }))),
-      ]);
+      const dropped = new Set(local.map((block) => block.client_id).filter((id) => !keptIds.has(id)));
+      const arrived: CalendarBlock[] = incoming.map((block) => ({ ...block, activity_date: date, source: "manual", client_id: makeClientId() }));
+      const fresh = new Set(arrived.map((block) => block.client_id));
+      mutateBlocks((current) => joinNights(
+        [...splitNights(current).filter((block) => block.activity_date !== date || !dropped.has(block.client_id)), ...arrived],
+        // Two activities that someone made separate here stay separate.
+        (tonight, morning) => tonight.client_id === morning.client_id || fresh.has(tonight.client_id) || fresh.has(morning.client_id),
+      ));
     }
     serverDaysRef.current[date] = server;
   }
@@ -600,11 +635,12 @@ export function TimelineEditor({
     return saveChain.current;
   }
 
-  function refreshWeek() {
+  function refreshWeek(start = rangeStart) {
+    const dates = loadedDates(start);
     saveChain.current = saveChain.current.then(async () => {
       try {
-        const rows = await fetchDays(weekDates);
-        for (const date of weekDates) applyServerDay(date, byDate(rows, date));
+        const rows = await fetchDays(dates);
+        for (const date of dates) applyServerDay(date, byDate(rows, date));
       } catch {
         // A background refresh may fail silently: the next save reads the server again.
       }
@@ -671,7 +707,7 @@ export function TimelineEditor({
 
   async function loadWeek(anchorDate: string) {
     const start = sundayWeekRange(anchorDate).start;
-    const dates = Array.from({ length: 7 }, (_, index) => shiftDateKey(start, index));
+    const dates = loadedDates(start);
     setLoading(true);
     try {
       const rows = await fetchDays(dates);
@@ -695,6 +731,7 @@ export function TimelineEditor({
 
   async function goToDate(date: string) {
     if (!date || loading) return;
+    homeRef.current = null;
     setPopup(null);
     if (sundayWeekRange(date).start !== rangeStart) {
       if (!(await queueSave())) {
@@ -704,6 +741,32 @@ export function TimelineEditor({
       if (!(await loadWeek(date))) return;
     }
     setSelectedDate(date);
+    setRevision((value) => value + 1);
+  }
+
+  /** Moves the calendar along with the popup, without the screen jumping. */
+  function showDay(date: string) {
+    if (date === selectedDate) return;
+    if (viewMode === "week" && visibleDates.includes(date)) return setSelectedDate(date);
+    const days = daysFrom(selectedDate, date);
+    if (viewMode === "day") {
+      homeRef.current ??= selectedDate;
+      shiftRef.current = Math.abs(days) === 1 ? days : 0;
+    }
+    setSelectedDate(date);
+    const { start } = sundayWeekRange(date);
+    if (start === rangeStart) return;
+    setRangeStart(start);
+    refreshWeek(start);
+  }
+
+  /** Without a popup the calendar is back on the day it was opened from. */
+  function endPopup() {
+    const home = homeRef.current;
+    homeRef.current = null;
+    setPopup(null);
+    if (home && viewMode === "day" && home !== selectedDate) showDay(home);
+    homeRef.current = null;
   }
 
   function shiftVisible(direction: -1 | 1) {
@@ -721,18 +784,21 @@ export function TimelineEditor({
   }
 
   function closePopup() {
-    const date = editing?.activity_date;
+    // The detail form can move an activity to a day that is not on the screen.
+    const moved = editing && !datesOf(editing).includes(selectedDate) ? editing.activity_date : null;
     // Steps that only adjusted an unsaved activity mean nothing once it is gone.
     setUndoSteps((steps) => steps.filter((step) => step.ids.length));
-    setPopup(null);
+    if (!moved) endPopup();
     if (popupRef.current?.contains(document.activeElement) && openerRef.current instanceof HTMLElement && openerRef.current.isConnected) {
       openerRef.current.focus({ preventScroll: true });
     }
-    if (date && date !== selectedDate) void goToDate(date);
+    if (moved) void goToDate(moved);
   }
 
-  const dayBlocksOf = (date: string, exceptId?: string) =>
-    blocksRef.current.filter((block) => block.activity_date === date && block.client_id !== exceptId);
+  const dayBlocksOf = (date: string, exceptId?: string) => lineOf(blocksRef.current, date, exceptId);
+
+  /** How far activities of a day may reach: into tomorrow, once tomorrow has been read. */
+  const limitsOf = (date: string) => ({ from: 0, to: serverDaysRef.current[shiftDateKey(date, 1)] ? LAST_END : 1440 });
 
   /** Which of a day's overlapping activities are drawn beside the others. */
   const sidesOf = (day: CalendarBlock[]) =>
@@ -742,23 +808,36 @@ export function TimelineEditor({
   const nowOn = (date: string) => (date === todayKey ? Math.floor(currentMinute / SNAP) * SNAP : undefined);
 
   function openDraft(date: string, minute: number) {
-    const place = draftAt(dayBlocksOf(date), minute);
+    const spot = settle({ activity_date: date, start_minute: minute, end_minute: minute });
+    const place = draftAt(dayBlocksOf(spot.activity_date), spot.start_minute, limitsOf(spot.activity_date));
     if (!place) return;
     setNotice(null);
-    setSelectedDate(date);
-    setPopup({ mode: "new", draft: { date, end: null, ...place } });
+    showDay(spot.activity_date);
+    setPopup({ mode: "new", draft: { date: spot.activity_date, end: null, ...place } });
   }
 
-  function openBlock(block: CalendarBlock) {
+  /** A new activity at a fixed time, which after midnight belongs to the next day. */
+  function draftOf(date: string, start: number, end: number, stay: boolean): Draft | null {
+    const spot = settle({ activity_date: date, start_minute: start, end_minute: end });
+    const place = placeDraft(dayBlocksOf(spot.activity_date), spot.start_minute, spot.start_minute, spot.end_minute, limitsOf(spot.activity_date));
+    return place && { date: spot.activity_date, ...place, stay };
+  }
+
+  function openBlock(block: CalendarBlock, date = block.activity_date) {
     setNotice(null);
-    setSelectedDate(block.activity_date);
+    showDay(viewMode === "week" && datesOf(block).includes(date) ? date : block.activity_date);
     setPopup({ mode: "edit", id: block.client_id });
+  }
+
+  /** The next empty time of this day itself, or null when it is full. */
+  function freeAfter(date: string, minute: number) {
+    const day = dayBlocksOf(date).filter((block) => block.end_minute > 0 && block.start_minute < 1440);
+    return nextFree(day, minute);
   }
 
   /** The button and keyboard way in: the first empty time after the last activity. */
   function openNext() {
-    const day = dayBlocksOf(selectedDate);
-    const free = nextFree(day, Math.max(0, ...day.map((block) => block.end_minute)));
+    const free = freeAfter(selectedDate, Math.max(0, ...dayBlocksOf(selectedDate).filter((block) => block.start_minute < 1440).map((block) => block.end_minute)));
     if (free === null) setNotice({ text: "Hari ini sudah penuh." });
     else openDraft(selectedDate, free);
   }
@@ -768,11 +847,20 @@ export function TimelineEditor({
     setPopup({ mode: "new", draft: next });
   }
 
+  /** Changed activities of a day's line, back on their own day. Null when one would span three days. */
+  function resized(day: CalendarBlock[], id: string, edge: "start" | "end", minute: number) {
+    const target = day.find((block) => block.client_id === id);
+    if (!target) return null;
+    const next = resizeEdge(day, target, edge, minute, sidesOf(day), limitsOf(target.activity_date))
+      .filter((block, index) => block !== day[index])
+      .map(settle);
+    return next.some((block) => block.end_minute > LAST_END) ? null : new Map(next.map((block) => [block.client_id, block]));
+  }
+
   function resizeEditing(edge: "start" | "end", minute: number) {
     if (!editing) return;
-    const day = dayBlocksOf(editing.activity_date);
-    const resized = new Map(resizeEdge(day, editing, edge, minute, sidesOf(day)).map((block) => [block.client_id, block]));
-    commit(blocksRef.current.map((block) => resized.get(block.client_id) ?? block));
+    const changed = resized(dayBlocksOf(editing.activity_date), editing.client_id, edge, minute);
+    if (changed) commit(blocksRef.current.map((block) => changed.get(block.client_id) ?? block));
   }
 
   /** A draft may run over other activities; it is then their second one. */
@@ -782,7 +870,7 @@ export function TimelineEditor({
     if (edge === "start" && from.end === null && minute >= from.from && minute <= from.to - SNAP) return { ...from, start: minute };
     const start = edge === "start" ? Math.min(end - SNAP, minute) : from.start;
     const stop = edge === "end" ? Math.max(from.start + SNAP, minute) : end;
-    const place = placeDraft(dayBlocksOf(from.date), from.start, start, stop);
+    const place = placeDraft(dayBlocksOf(from.date), from.start, start, stop, limitsOf(from.date));
     return place ? { ...from, ...place } : from;
   }
 
@@ -830,11 +918,10 @@ export function TimelineEditor({
     }
     commit([...blocksRef.current, block]);
     if (draft.stay) return setPopup({ mode: "edit", id: block.client_id });
-    const day = dayBlocksOf(draft.date);
-    const free = nextFree(day, block.end_minute);
-    const room = free === null ? null : roomAt(day, free);
+    const free = freeAfter(draft.date, block.end_minute);
+    const room = free === null ? null : roomAt(dayBlocksOf(draft.date), free, limitsOf(draft.date));
     if (free === null || !room) {
-      setPopup(null);
+      endPopup();
       setNotice({ text: "Hari ini lengkap, 24 jam", undoable: true });
     } else {
       setPopup({ mode: "new", draft: { date: draft.date, start: free, end: null, ...room } });
@@ -846,7 +933,7 @@ export function TimelineEditor({
     const source = shiftDateKey(target, -1);
     setLoading(true);
     try {
-      const rows = serverDaysRef.current[source] ? dayBlocksOf(source) : await fetchDays([source]);
+      const rows = serverDaysRef.current[source] ? byDate(splitNights(blocksRef.current), source) : await fetchDays([source]);
       if (!rows.length) {
         setNotice({ text: "Hari sebelumnya belum dicatat." });
         return;
@@ -883,7 +970,7 @@ export function TimelineEditor({
       .filter((block) => (block.end_minute - block.start_minute) / perPixel < EASY_TAP_PX
         && minute > block.start_minute - TAP_MARGIN_PX * perPixel && minute < block.end_minute + TAP_MARGIN_PX * perPixel)
       .sort((a, b) => centre(a) - centre(b))[0];
-    return hit ?? near;
+    return hit ?? blocksRef.current.find((block) => block.client_id === near?.client_id);
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
@@ -891,23 +978,24 @@ export function TimelineEditor({
     if (!grid || event.button !== 0 || loading || gestureRef.current) return;
     if (event.target instanceof Element && event.target.closest("button")) return;
     const date = dateFromPointer(event.clientX);
-    const minute = Math.max(0, Math.min(1439, minuteAt(event.clientY, grid)));
+    const minute = clamp(minuteAt(event.clientY, grid, length), 0, length - 1);
     const touch = event.pointerType !== "mouse";
-    const base = { pointerId: event.pointerId, touch, date, startX: event.clientX, startY: event.clientY, y: event.clientY, moved: false };
+    const base = { pointerId: event.pointerId, touch, date, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, minute, extra: 0, moved: false };
     const handle = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-edge]") : null;
     grid.setPointerCapture(event.pointerId);
+    requestAnimationFrame((time) => glide(time, event.pointerId));
 
     if (handle) {
       const edge = handle.dataset.edge as "start" | "end";
       if (handle.dataset.of === "draft" && draft) {
         gestureRef.current = { ...base, kind: "draft-edge", edge, before: draft, latest: draft, popup };
-        requestAnimationFrame(glide);
         return;
       }
       const target = blocksRef.current.find((block) => block.client_id === handle.dataset.of);
       if (target) {
-        gestureRef.current = { ...base, kind: "edge", edge, id: target.client_id, day: dayBlocksOf(target.activity_date) };
-        requestAnimationFrame(glide);
+        const day = dayBlocksOf(target.activity_date);
+        const ids = new Set(day.map((block) => block.client_id));
+        gestureRef.current = { ...base, kind: "edge", edge, id: target.client_id, day, originals: blocksRef.current.filter((block) => ids.has(block.client_id)) };
         return;
       }
     }
@@ -915,7 +1003,7 @@ export function TimelineEditor({
     const block = blockUnder(event, date, minute);
     const anchor = Math.floor(minute / SNAP) * SNAP;
     if (!block) {
-      gestureRef.current = { ...base, kind: "empty", anchor, room: roomAt(dayBlocksOf(date), minute) };
+      gestureRef.current = { ...base, kind: "empty", anchor, room: roomAt(dayBlocksOf(date), minute, limitsOf(date)) };
       return;
     }
     const gesture: Gesture = { ...base, kind: "block", anchor, original: block, moving: false };
@@ -931,40 +1019,84 @@ export function TimelineEditor({
     }
   }
 
-  function dragEdge() {
-    const gesture = gestureRef.current;
+  /** How far a gesture has come. In a week, pulling well into the next column goes on to the next day. */
+  function travelOf(gesture: Gesture) {
     const grid = timelineGridRef.current;
-    if (!grid || !gesture) return;
-    const raw = minuteAt(gesture.y, grid);
-    const minute = snapMinute(raw);
+    if (!grid) return 0;
+    const down = minuteAt(gesture.y, grid, length) - gesture.minute;
+    if (viewMode === "day") return down;
+    const columns = (gesture.x - gesture.startX) / (grid.getBoundingClientRect().width / 7);
+    const days = Math.sign(columns) * Math.floor(Math.abs(columns) + 0.4);
+    if (days) gesture.extra = 0;
+    return down + days * 1440 + gesture.extra;
+  }
+
+  function track(gesture: Gesture) {
     if (gesture.kind === "draft-edge") {
       const from = { ...gesture.before, end: draftEnd(gesture.before) };
-      gesture.latest = moveDraftEdge(from, gesture.edge, from.over ? minute : snapMinute(heldBack(raw, from)));
+      const raw = (gesture.edge === "start" ? from.start : from.end) + travelOf(gesture);
+      gesture.latest = moveDraftEdge(from, gesture.edge, snapMinute(from.over ? raw : heldBack(raw, from)));
       setPopup({ mode: "new", draft: gesture.latest });
     } else if (gesture.kind === "edge") {
       const target = gesture.day.find((block) => block.client_id === gesture.id);
       if (!target) return;
-      const resized = new Map(resizeEdge(gesture.day, target, gesture.edge, minute, sidesOf(gesture.day)).map((block) => [block.client_id, block]));
-      mutateBlocks((current) => current.map((block) => resized.get(block.client_id) ?? block));
+      const changed = resized(gesture.day, gesture.id, gesture.edge, snapMinute((gesture.edge === "start" ? target.start_minute : target.end_minute) + travelOf(gesture)));
+      if (!changed) return;
+      const originals = new Map(gesture.originals.map((block) => [block.client_id, block]));
+      mutateBlocks((current) => current.map((block) => changed.get(block.client_id) ?? originals.get(block.client_id) ?? block));
+    } else if (gesture.kind === "empty") {
+      sweepTo(gesture, gesture.minute + travelOf(gesture));
+    } else {
+      const { original } = gesture;
+      const duration = original.end_minute - original.start_minute;
+      const grid = timelineGridRef.current;
+      if (!grid) return;
+      const wanted = snapMinute(original.start_minute + minuteAt(gesture.y, grid, length) - gesture.minute);
+      let next = { ...original };
+      if (viewMode === "week") {
+        const date = shiftDateKey(original.activity_date, daysFrom(gesture.date, dateFromPointer(gesture.x)));
+        const start = clamp(wanted, 0, 1440 - SNAP);
+        next = { ...next, activity_date: date, start_minute: start };
+      } else {
+        // Anywhere in the two days on the screen; what already sticks out of them may stay there.
+        const offset = daysFrom(selectedDate, original.activity_date) * 1440;
+        const low = Math.min(0, original.start_minute + offset);
+        const high = Math.max(limitsOf(selectedDate).to, original.end_minute + offset) - duration;
+        next.start_minute = clamp(wanted + offset, low, high) - offset;
+      }
+      next.end_minute = next.start_minute + duration;
+      updateBlock(original.client_id, () => settle(next));
     }
   }
 
-  /** Near an edge of the visible part the calendar keeps moving, so a long activity takes one drag. */
-  function glide() {
+  /** Near an edge of the visible part the calendar keeps moving, so a drag into tomorrow takes one go. */
+  function glide(time: number, pointerId: number, before = time, rest = 0) {
     const gesture = gestureRef.current;
     const scroller = scrollRef.current;
-    if (!scroller || (gesture?.kind !== "edge" && gesture?.kind !== "draft-edge")) return;
-    if (gesture.moved && (zoomed || scrolls)) {
-      const box = scroller.getBoundingClientRect();
-      const top = box.top + (weekHeaderRef.current?.offsetHeight ?? 0);
-      const bottom = compact && popupRef.current ? Math.min(box.bottom, popupRef.current.getBoundingClientRect().top) : box.bottom;
-      const margin = Math.min(28, (bottom - top) * 0.1);
-      const before = scroller.scrollTop;
-      if (gesture.y < top + margin && gesture.y < gesture.startY) scroller.scrollTop -= 3.5;
-      else if (gesture.y > bottom - margin && gesture.y > gesture.startY) scroller.scrollTop += 3.5;
-      if (scroller.scrollTop !== before) dragEdge();
+    const grid = timelineGridRef.current;
+    if (!scroller || !grid || gesture?.pointerId !== pointerId) return;
+    const dragging = gesture.moved && (gesture.kind !== "block" || gesture.moving) && !(gesture.kind === "empty" && gesture.touch && (zoomed || scrolls));
+    const box = scroller.getBoundingClientRect();
+    const top = box.top + (weekHeaderRef.current?.offsetHeight ?? 0);
+    const bottom = compact && popupRef.current ? Math.min(box.bottom, popupRef.current.getBoundingClientRect().top) : box.bottom;
+    const margin = zoomed || scrolls ? Math.min(28, (bottom - top) * 0.1) : 5;
+    const up = top + margin - gesture.y;
+    const down = gesture.y - (bottom - margin);
+    const seconds = Math.min(0.05, (time - before) / 1000);
+    const hours = (depth: number) => Math.min(4, 1.5 + depth / 30) * seconds;
+    let carry = 0;
+    if (dragging && viewMode === "week" && gesture.kind !== "block" && gesture.y > gesture.startY && minuteAt(gesture.y, grid, length) > 1440) {
+      // Held below the column: the activity grows on into the next day.
+      gesture.extra += hours(0) * 60;
+      track(gesture);
+    } else if (dragging && (viewMode === "day" || scrolls)) {
+      const pixels = rest + hourRef.current * (up > 0 && gesture.y < gesture.startY ? -hours(up) : down > 0 && gesture.y > gesture.startY ? hours(down) : 0);
+      carry = pixels % 1;
+      const was = scroller.scrollTop;
+      if (Math.trunc(pixels)) scroller.scrollTop += Math.trunc(pixels);
+      if (scroller.scrollTop !== was) track(gesture);
     }
-    requestAnimationFrame(glide);
+    requestAnimationFrame((next) => glide(next, pointerId, time, carry));
   }
 
   /** Marks out a new activity from where the finger or mouse went down. */
@@ -975,6 +1107,7 @@ export function TimelineEditor({
       gesture.anchor,
       Math.min(gesture.anchor, Math.floor(held / SNAP) * SNAP),
       Math.max(gesture.anchor + SNAP, Math.ceil(held / SNAP) * SNAP),
+      limitsOf(gesture.date),
     );
     if (!place) return setNotice({ text: TOO_MANY, error: true });
     gesture.swept = { date: gesture.date, start: place.start, end: place.end, over: place.over };
@@ -985,34 +1118,26 @@ export function TimelineEditor({
     const gesture = gestureRef.current;
     const grid = timelineGridRef.current;
     if (!gesture || !grid || event.pointerId !== gesture.pointerId) return;
+    gesture.x = event.clientX;
     gesture.y = event.clientY;
-    const deltaY = event.clientY - gesture.startY;
-    if (!gesture.moved && Math.hypot(event.clientX - gesture.startX, deltaY) <= (gesture.touch ? DRAG_THRESHOLD : 4)) return;
+    if (!gesture.moved && Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <= (gesture.touch ? DRAG_THRESHOLD : 4)) return;
     gesture.moved = true;
 
-    if (gesture.kind === "edge" || gesture.kind === "draft-edge") {
-      dragEdge();
-    } else if (gesture.kind === "empty") {
-      // Zoomed in, a finger on empty space scrolls instead.
-      if (gesture.touch && (zoomed || scrolls)) return;
-      sweepTo(gesture, minuteAt(event.clientY, grid));
-    } else {
+    // Zoomed in, a finger on empty space scrolls instead.
+    if (gesture.kind === "empty" && gesture.touch && (zoomed || scrolls)) return;
+    if (gesture.kind === "block") {
       if (gesture.touch && !gesture.moving) {
         // A finger that moves straight away marks a second activity; holding first moves this one.
         clearHold();
         if (zoomed || scrolls) return;
-        const { pointerId, touch, date, startX, startY, y, moved, anchor } = gesture;
-        const marking = { pointerId, touch, date, startX, startY, y, moved, kind: "empty" as const, anchor, room: null };
+        const { pointerId, touch, date, startX, startY, x, y, minute, extra, moved, anchor } = gesture;
+        const marking: Gesture = { pointerId, touch, date, startX, startY, x, y, minute, extra, moved, kind: "empty", anchor, room: null };
         gestureRef.current = marking;
-        return sweepTo(marking, minuteAt(event.clientY, grid));
+        return track(marking);
       }
       gesture.moving = true;
-      const { original } = gesture;
-      const duration = original.end_minute - original.start_minute;
-      const start = clampBlockStart(original.start_minute + snapDelta(deltaY / hourRef.current * 60), duration);
-      const date = dateFromPointer(event.clientX);
-      updateBlock(original.client_id, (block) => ({ ...block, activity_date: date, start_minute: start, end_minute: start + duration }));
     }
+    track(gesture);
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
@@ -1032,29 +1157,31 @@ export function TimelineEditor({
     } else if (gesture.kind === "empty") {
       setSweep(null);
       const { swept } = gesture;
-      const place = swept && placeDraft(dayBlocksOf(swept.date), swept.start, swept.start, swept.end);
-      if (place) {
+      const next = swept && draftOf(swept.date, swept.start, swept.end, !gesture.room);
+      if (next) {
         setNotice(null);
-        setSelectedDate(gesture.date);
-        setPopup({ mode: "new", draft: { date: gesture.date, ...place, stay: !gesture.room } });
+        showDay(next.date);
+        setPopup({ mode: "new", draft: next });
       } else if (!gesture.moved) {
-        const minute = minuteAt(gesture.startY, grid);
-        const inDraft = subject && draft && subject.date === gesture.date && minute >= subject.start && minute < subject.end;
-        if (!inDraft) openDraft(gesture.date, Math.max(0, Math.min(1439, minute)));
+        const minute = draft ? gesture.minute - daysFrom(gesture.date, draft.date) * 1440 : 0;
+        if (!(draft && minute >= draft.start && minute < draftEnd(draft))) openDraft(gesture.date, gesture.minute);
+      } else {
+        setRevision((value) => value + 1);
       }
     } else if (!gesture.moving) {
-      if (!gesture.moved) openBlock(gesture.original);
+      if (!gesture.moved) openBlock(gesture.original, gesture.date);
     } else {
       setNotice(null);
       const current = blocksRef.current.find((block) => block.client_id === gesture.original.client_id);
       if (!current) return;
       if (!canPlace(current, blocksRef.current)) {
         replaceBlocks(before);
+        setRevision((value) => value + 1);
         setNotice({ text: TOO_MANY, error: true });
         return;
       }
       commit(blocksRef.current, before);
-      setSelectedDate(current.activity_date);
+      if (viewMode === "week" || editing?.client_id === current.client_id) showDay(current.activity_date);
       setRevision((value) => value + 1);
     }
   }
@@ -1068,6 +1195,8 @@ export function TimelineEditor({
     setSweep(null);
     if (gesture.kind === "draft-edge") setPopup(gesture.popup);
     else replaceBlocks(before);
+    // A finger that scrolls also ends up here, and must not be sent back.
+    if (!zoomed && !scrolls) setRevision((value) => value + 1);
   }
 
   function applyEdit(next: TimeBlock) {
@@ -1083,25 +1212,6 @@ export function TimelineEditor({
     return null;
   }
 
-  /** An activity past midnight is stored as two blocks, one per day. */
-  function continueTomorrow(next: TimeBlock, endMinute: number) {
-    if (!editing) return null;
-    const tonight: CalendarBlock = { ...editing, ...next, end_minute: 1440 };
-    const tomorrow: CalendarBlock = {
-      ...tonight,
-      id: undefined,
-      client_id: makeClientId(),
-      activity_date: shiftDateKey(tonight.activity_date, 1),
-      start_minute: 0,
-      end_minute: endMinute,
-    };
-    if (!canPlace(tonight, blocksRef.current) || !canPlace(tomorrow, blocksRef.current)) return TOO_MANY;
-    commit([...blocksRef.current.map((block) => (block.client_id === tonight.client_id ? tonight : block)), tomorrow]);
-    closePopup();
-    setNotice({ text: `Lanjut sampai ${minuteLabel(endMinute)} besok`, undoable: true });
-    return null;
-  }
-
   function deleteEditing() {
     if (!editing) return;
     commit(blocksRef.current.filter((block) => block.client_id !== editing.client_id));
@@ -1112,24 +1222,25 @@ export function TimelineEditor({
   function splitEditing() {
     if (!editing) return;
     const middle = editing.start_minute + Math.round((editing.end_minute - editing.start_minute) / 2 / SNAP) * SNAP;
-    const second: CalendarBlock = { ...editing, id: undefined, client_id: makeClientId(), start_minute: middle };
+    const second = settle<CalendarBlock>({ ...editing, id: undefined, client_id: makeClientId(), start_minute: middle });
     commit([...blocksRef.current.map((block) => (block.client_id === editing.client_id ? { ...block, end_minute: middle } : block)), second]);
+    showDay(second.activity_date);
     setPopup({ mode: "edit", id: second.client_id });
   }
 
   function duplicateEditing() {
     if (!editing) return null;
     const duration = editing.end_minute - editing.start_minute;
-    const start = clampBlockStart(editing.end_minute, duration);
-    const copy: CalendarBlock = {
+    const copy = settle<CalendarBlock>({
       ...editing,
       id: undefined,
       client_id: makeClientId(),
-      start_minute: start,
-      end_minute: start + duration,
-    };
+      start_minute: editing.end_minute,
+      end_minute: editing.end_minute + duration,
+    });
     if (!canPlace(copy, blocksRef.current)) return "Tidak ada ruang setelah aktivitas ini.";
     commit([...blocksRef.current, copy]);
+    showDay(copy.activity_date);
     setPopup({ mode: "edit", id: copy.client_id });
     return null;
   }
@@ -1138,17 +1249,20 @@ export function TimelineEditor({
   function alongsideOf(block: CalendarBlock) {
     const { activity_date: date, start_minute: start, end_minute: end } = block;
     const middle = start + Math.round((end - start) / 2 / SNAP) * SNAP;
-    const day = blocks.filter((other) => other.activity_date === date);
+    const day = lineOf(blocks, date);
+    const limits = { from: 0, to: LAST_END };
     const slots = [middle < end ? middle : start, ...Array.from({ length: (end - start) / SNAP }, (_, index) => start + index * SNAP)];
-    const slot = slots.find((minute) => sharedRoomAt(day, minute));
-    const place = slot === undefined ? null : placeDraft(day, slot, slot, end);
-    return place && { date, ...place, stay: true };
+    const slot = slots.find((minute) => sharedRoomAt(day, minute, limits));
+    return slot === undefined ? null : { date, slot, end };
   }
 
   const alongside = editing && alongsideOf(editing);
 
   function addAlongside() {
-    if (alongside) setPopup({ mode: "new", draft: alongside });
+    const next = alongside && draftOf(alongside.date, alongside.slot, alongside.end, true);
+    if (!next) return;
+    showDay(next.date);
+    setPopup({ mode: "new", draft: next });
   }
 
   // Shorter on a phone, also without the weekday below: otherwise the buttons move to a second row.
@@ -1157,15 +1271,15 @@ export function TimelineEditor({
     viewMode === "week"
       ? `${shortDate(rangeStart, rangeStart.slice(0, 7) === rangeEnd.slice(0, 7) ? { month: undefined } : {})} – ${shortDate(rangeEnd, { year: headerYear })}`
       : shortDate(selectedDate, { weekday: compact && headerYear ? undefined : "short", year: headerYear });
-  const dayIsEmpty = !loading && !open && !sweep && !blocks.some((block) => block.activity_date === selectedDate);
+  const dayIsEmpty = !loading && !open && !sweep && !lineOf(blocks, selectedDate).some((block) => block.start_minute < 1440 && block.end_minute > 0);
   const navButton = "grid size-11 shrink-0 place-items-center rounded-lg border border-border hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:size-9";
   const gutter = `${compact ? 48 : 64}px`;
   const docked = open && !compact && viewMode === "day";
   const popupPlace = compact
-    ? "fixed inset-x-0 bottom-0 z-50 flex max-h-[72svh] rounded-t-2xl shadow-[0_-10px_34px_rgb(0_0_0/0.2)] sheet-in"
+    ? "fixed inset-x-2 bottom-[max(0.5rem,env(safe-area-inset-bottom))] z-50 flex max-h-[72svh] shadow-[0_6px_30px_rgb(0_0_0/0.3)] sheet-in"
     : docked
-      ? "absolute right-2 top-2 z-50 flex max-h-[calc(100%-1rem)] w-[340px] rounded-2xl shadow-sm"
-      : "fixed z-50 flex max-h-[calc(100svh-1rem)] w-[340px] rounded-2xl shadow-2xl";
+      ? "absolute right-2 top-2 z-50 flex max-h-[calc(100%-1rem)] w-[340px] shadow-sm"
+      : "fixed z-50 flex max-h-[calc(100svh-1rem)] w-[340px] shadow-2xl";
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
@@ -1251,14 +1365,14 @@ export function TimelineEditor({
             ) : null}
 
             <div ref={contentRef} className="grid" style={{ paddingTop: PAD, gridTemplateColumns: `${gutter} minmax(0, 1fr)` }}>
-              <div className="relative border-r border-border" style={{ height: at(1440) }}>
-                {Array.from({ length: 25 }, (_, index) => index).filter((index) => hour >= 24 || index % 2 === 0).map((index) => (
+              <div className="relative border-r border-border" style={{ height: at(length) }}>
+                {Array.from({ length: length / 60 + 1 }, (_, index) => index).filter((index) => hour >= 24 || index % 2 === 0).map((index) => (
                   <div
                     key={index}
                     className="absolute right-2 -translate-y-1/2 font-mono text-[11px] leading-none tabular-nums text-muted-foreground"
                     style={{ top: at(index * 60) }}
                   >
-                    {minuteLabel(index * 60)}
+                    {endLabel(index * 60)}
                   </div>
                 ))}
               </div>
@@ -1271,12 +1385,12 @@ export function TimelineEditor({
                 onPointerCancel={handlePointerCancel}
                 className="relative grid cursor-pointer select-none [-webkit-touch-callout:none]"
                 style={{
-                  height: at(1440),
+                  height: at(length),
                   gridTemplateColumns: `repeat(${visibleDates.length}, minmax(0, 1fr))`,
                   touchAction: zoomed || scrolls ? "pan-x pan-y" : viewMode === "week" ? "pan-x" : "none",
                 }}
               >
-                {Array.from({ length: 25 }, (_, index) => (
+                {Array.from({ length: length / 60 + 1 }, (_, index) => (
                   <div
                     key={index}
                     className={`pointer-events-none absolute inset-x-0 border-t ${hour < 24 && index % 2 ? "border-border/40" : "border-border/80"}`}
@@ -1285,31 +1399,52 @@ export function TimelineEditor({
                 ))}
 
                 {visibleDates.map((date) => {
-                  const dayBlocks = visibleBlocks.filter((block) => block.activity_date === date);
-                  const sides = sidesOf(dayBlocks);
-                  const ghost = sweep?.date === date ? sweep : draft && subject?.date === date ? { ...subject, over: draft.over } : null;
-                  const aside = editing ? sides.has(editing) : draft?.over;
+                  const line = lineOf(blocks, date);
+                  const beside = sidesOf(line);
+                  const sides = new Set([...beside].map((block) => block.client_id));
+                  const onScreen = (from: number, to: number) => from < length && to > 0;
+                  const dayBlocks = line.filter((block) => onScreen(block.start_minute, block.end_minute));
+                  const inColumn = <T extends { date: string; start: number; end: number }>(item: T): T => {
+                    const offset = daysFrom(date, item.date) * 1440;
+                    return { ...item, start: item.start + offset, end: item.end + offset };
+                  };
+                  const marked = sweep ? inColumn(sweep) : draft && subject ? inColumn({ ...subject, over: draft.over }) : null;
+                  const ghost = marked && onScreen(marked.start, marked.end) ? marked : null;
+                  const handles = subject && !sweep ? inColumn(subject) : null;
+                  const aside = editing ? sides.has(editing.client_id) : draft?.over;
+                  // A night that runs out of the last column keeps its handle at the bottom.
+                  const lastColumn = date === visibleDates.at(-1);
+                  const now = currentMinute + daysFrom(date, todayKey) * 1440;
+                  const gaps = Array.from({ length: length / 1440 }, (_, index) => index * 1440).flatMap((from) => gapsBetween(dayBlocks
+                    .map((block) => ({ start: Math.max(from, block.start_minute), end: Math.min(from + 1440, block.end_minute) }))
+                    .filter((part) => part.start < part.end)));
                   return (
                     <div
                       key={date}
                       data-day={date}
                       className={`relative border-r border-border/80 last:border-r-0 ${viewMode === "week" && selectedDate === date ? "bg-primary/[0.03]" : ""}`}
                     >
-                      {date === todayKey ? (
-                        <div className="pointer-events-none absolute inset-x-0 z-30 flex items-center" style={{ top: at(currentMinute) }}>
+                      {now >= 0 && now < length ? (
+                        <div className="pointer-events-none absolute inset-x-0 z-30 flex items-center" style={{ top: at(now) }}>
                           <span className="-ml-1 size-2.5 -translate-y-1/2 rounded-full bg-rose-500" />
                           <span className="h-px flex-1 -translate-y-1/2 bg-rose-500" />
                         </div>
                       ) : null}
 
                       {date === selectedDate && dayIsEmpty ? (
-                        <div className="pointer-events-none absolute inset-x-1 top-1/2 z-20 flex -translate-y-1/2 flex-col items-center gap-2 text-center">
+                        <div className="pointer-events-none absolute inset-x-1 z-20 flex -translate-y-1/2 flex-col items-center gap-2 text-center" style={{ top: at(720) }}>
                           <span className="rounded bg-card px-2 text-sm text-muted-foreground">Ketuk untuk mengisi</span>
                           <button type="button" onClick={() => void copyPreviousDay()} className="pointer-events-auto inline-flex min-h-11 max-w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-semibold hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary"><Copy className="size-3.5 shrink-0" aria-hidden="true" /> Salin kemarin</button>
                         </div>
                       ) : null}
 
-                      {gapsBetween(dayBlocks).map(({ from, to }) => (
+                      {length > 1440 ? (
+                        <div className="pointer-events-none absolute inset-x-0 z-[32] border-t-2 border-dashed" style={{ top: at(1440), height: at(1440), borderColor: "color-mix(in srgb, var(--foreground) 65%, transparent)" }}>
+                          <span className="sticky top-2 float-right mr-1.5 mt-2.5 rounded-lg bg-foreground px-2 py-1 text-xs font-semibold leading-none text-background">{shortDate(shiftDateKey(date, 1), { weekday: "short" })}</span>
+                        </div>
+                      ) : null}
+
+                      {gaps.map(({ from, to }) => (
                         <div key={`gap-${from}`} className="pointer-events-none absolute inset-x-[3px] grid place-items-center overflow-hidden rounded-md border border-dashed border-muted-foreground/50 text-[11px] leading-none text-muted-foreground" style={{ top: at(from, 1), height: at(to - from, -2) }}>
                           {(to - from) / 60 * hour >= 16 && !(ghost && ghost.start < to && ghost.end > from) ? `Kosong ${formatDuration(to - from)}` : null}
                         </div>
@@ -1317,42 +1452,50 @@ export function TimelineEditor({
 
                       {dayBlocks.map((block) => {
                         const category = categoryMap.get(block.category_id);
-                        const side = sides.has(block);
-                        const height = (block.end_minute - block.start_minute) / 60 * hour - 2;
+                        const side = sides.has(block.client_id);
+                        // In a week a night is drawn in two columns; each shows its own part.
+                        const shownStart = Math.max(0, block.start_minute);
+                        const shownEnd = Math.min(length, block.end_minute);
+                        const began = block.start_minute < 0;
+                        const goesOn = block.end_minute > length;
+                        const height = (shownEnd - shownStart) / 60 * hour - 2;
                         const color = category?.color ?? "#64748b";
                         const name = block.title || category?.name || "Aktivitas";
-                        const time = `${minuteLabel(block.start_minute)}–${minuteLabel(block.end_minute)}`;
+                        const full = `${minuteLabel((block.start_minute + 1440) % 1440)}–${endLabel((block.end_minute - 1) % 1440 + 1)}${began || block.end_minute > 1440 && block.start_minute < 1440 ? " besok" : ""}`;
+                        const time = began ? `s.d. ${endLabel(block.end_minute)}` : full.replace(" besok", "");
                         const selected = editing?.client_id === block.client_id;
                         const stacked = (side || viewMode === "week") && height >= 34;
                         // The label keeps clear of an activity drawn over its right half.
-                        const labelEnd = block.start_minute + 24 / hour * 60;
-                        const narrow = !side && dayBlocks.some((other) => sides.has(other) && other.start_minute < Math.min(labelEnd, block.end_minute) && other.end_minute > block.start_minute);
+                        const labelEnd = shownStart + 24 / hour * 60;
+                        const narrow = !side && dayBlocks.some((other) => sides.has(other.client_id) && other.start_minute < Math.min(labelEnd, shownEnd) && other.end_minute > shownStart);
                         const text = height < 8.5 ? "text-[0px]" : height < 13 ? `grid content-center leading-none ${height < 11 ? "text-[9px]" : "text-[10px]"}` : height < 20 ? "text-[11px] leading-[12px]" : "text-xs leading-4 py-0.5";
                         return (
                           <div
                             key={block.client_id}
                             data-block={block.client_id}
-                            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openBlock(block); } }}
+                            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openBlock(settle(block), date); } }}
                             role="button"
-                            tabIndex={0}
-                            aria-label={`${name}, ${time}`}
-                            className={`group absolute overflow-hidden rounded-md border border-black/10 px-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground dark:border-white/10 ${selected ? `${side ? "z-30" : "z-[11]"} outline-2 outline-offset-2 outline-foreground` : side ? "z-[15]" : "z-10"} ${text}`}
+                            tabIndex={began && date !== visibleDates[0] ? -1 : 0}
+                            aria-label={`${name}, ${full}`}
+                            className={`group absolute overflow-hidden ${began ? "" : "rounded-t-md"} ${goesOn ? "" : "rounded-b-md"} border border-black/10 px-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground dark:border-white/10 ${selected ? `${side ? "z-30" : "z-[11]"} outline-2 outline-offset-2 outline-foreground` : side ? "z-[15]" : "z-10"} ${text}`}
                             style={{
-                              top: at(block.start_minute, 1),
-                              height: at(block.end_minute - block.start_minute, -2),
+                              top: at(shownStart, began ? 0 : 1),
+                              height: at(shownEnd - shownStart, -2 + (began ? 1 : 0) + (goesOn ? 1 : 0)),
                               left: side ? "55%" : "3px",
                               right: "3px",
                               ...(side ? { boxShadow: "0 0 0 2px var(--card)" } : {}),
+                              // Only the first pixels of tomorrow show under a full day: no cut-off label there.
+                              ...(length > 1440 && shownStart === 1440 && height >= 34 ? { paddingTop: PAD + 2 } : {}),
                               ...(narrow ? { paddingRight: "47%" } : {}),
                               backgroundColor: color,
                               color: textColor(color),
                             }}
-                            title={`${name} · ${time}`}
+                            title={`${name} · ${full}`}
                           >
                             <div className={height < 13 ? "whitespace-nowrap" : "truncate"}><span className="font-semibold">{name}</span>{stacked || side ? null : <span className="ml-1.5 tabular-nums opacity-90">{time}</span>}</div>
                             {stacked && !(side && viewMode === "week") ? <div className="truncate text-[11px] leading-3 tabular-nums opacity-90">{time}</div> : null}
                             {height >= 74 && block.note ? <div className="mt-1 line-clamp-2 text-[11px] leading-3 opacity-80">{block.note}</div> : null}
-                            {!compact && height >= 20 ? (["start", "end"] as const).map((edge) => (
+                            {!compact && height >= 20 ? (["start", "end"] as const).filter((edge) => (edge === "start" ? !began : !goesOn)).map((edge) => (
                               <div key={edge} data-edge={edge} data-of={block.client_id} className={`absolute inset-x-1 h-1.5 cursor-ns-resize rounded-full bg-current opacity-0 pointer-coarse:hidden group-hover:opacity-70 ${edge === "start" ? "top-0" : "bottom-0"}`} />
                             )) : null}
                           </div>
@@ -1360,18 +1503,22 @@ export function TimelineEditor({
                       })}
 
                       {ghost ? (
-                        <div className={`pointer-events-none absolute right-[3px] z-20 overflow-hidden whitespace-nowrap rounded-md border-2 border-dashed px-1.5 text-xs font-semibold leading-4 tabular-nums text-emerald-950 dark:text-emerald-100 ${ghost.over ? "left-[55%]" : "left-[3px] bg-emerald-500/15"}`} style={{ borderColor: "var(--primary)", ...(ghost.over ? { backgroundColor: "color-mix(in srgb, var(--primary) 22%, var(--card))" } : {}), top: at(ghost.start), height: at(ghost.end - ghost.start) }}>
-                          {(ghost.end - ghost.start) / 60 * hour < 18 ? null : ghost.over ? viewMode === "week" ? null : `${minuteLabel(ghost.start)}–${minuteLabel(ghost.end)}` : sweep || draft?.end != null ? `${minuteLabel(ghost.start)}–${minuteLabel(ghost.end)} · ${formatDuration(ghost.end - ghost.start)}` : `${minuteLabel(ghost.start)}–…`}
+                        <div className={`pointer-events-none absolute right-[3px] z-20 overflow-hidden whitespace-nowrap rounded-md border-2 border-dashed px-1.5 text-xs font-semibold leading-4 tabular-nums text-emerald-950 dark:text-emerald-100 ${ghost.over ? "left-[55%]" : "left-[3px] bg-emerald-500/15"}`} style={{ borderColor: "var(--primary)", ...(ghost.over ? { backgroundColor: "color-mix(in srgb, var(--primary) 22%, var(--card))" } : {}), top: at(Math.max(0, ghost.start)), height: at(Math.min(length, ghost.end) - Math.max(0, ghost.start)) }}>
+                          {(Math.min(length, ghost.end) - Math.max(0, ghost.start)) / 60 * hour < 18 || (ghost.over && viewMode === "week") ? null
+                            : ghost.start < 0 ? `s.d. ${endLabel(ghost.end)}`
+                            : `${minuteLabel(ghost.start % 1440)}–${endLabel((ghost.end - 1) % 1440 + 1)}${ghost.over ? "" : ` · ${formatDuration(ghost.end - ghost.start)}`}`}
                         </div>
                       ) : null}
 
-                      {subject?.date === date && !sweep ? (["start", "end"] as const).map((edge) => (
+                      {handles ? (["start", "end"] as const).filter((edge) => (edge === "start"
+                        ? handles.start >= 0 && handles.start < length
+                        : handles.end > 0 && (handles.end <= length || (lastColumn && handles.start < length)))).map((edge) => (
                         <div
                           key={edge}
                           data-edge={edge}
                           data-of={editing?.client_id ?? "draft"}
                           className={`absolute z-[35] grid h-[34px] -translate-x-1/2 -translate-y-1/2 cursor-ns-resize touch-none place-items-center ${viewMode === "week" ? "w-10" : "w-[70px]"}`}
-                          style={{ top: at(edge === "start" ? subject.start : subject.end), left: aside ? (edge === "start" ? "90%" : "66%") : edge === "start" ? "65%" : "88%" }}
+                          style={{ top: at(edge === "start" ? handles.start : Math.min(length, handles.end)), left: aside ? (edge === "start" ? "90%" : "66%") : edge === "start" ? "65%" : "88%" }}
                         >
                           <span className={`h-3.5 rounded-full border-[3px] bg-foreground ${viewMode === "week" ? "w-8" : "w-[46px]"}`} style={{ borderColor: "var(--card)" }} />
                         </div>
@@ -1388,6 +1535,7 @@ export function TimelineEditor({
           key={popupKey}
           ref={popupRef}
           className={popupPlace}
+          sheet={compact}
           draft={draft}
           block={editing}
           categories={initialCategories}
@@ -1404,7 +1552,6 @@ export function TimelineEditor({
           onDelete={deleteEditing}
           onSplit={splitEditing}
           onChange={applyEdit}
-          onContinue={continueTomorrow}
           onDuplicate={duplicateEditing}
           onAlongside={addAlongside}
         />

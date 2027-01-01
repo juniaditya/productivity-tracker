@@ -267,6 +267,20 @@ Disetujui 26 Desember 2026, tanpa perubahan database.
 
 Pilihan yang ditolak: Sisipkan dan Menyela, yang mengurung kegiatan kedua di dalam satu kegiatan.
 
+### Popup "Bilah" dan kegiatan lewat tengah malam
+
+Disetujui 1 Januari 2027, tanpa perubahan database. Ini mengganti susunan popup dan batas 24:00 di bagian sebelumnya.
+
+- **Popup:** bilah kecil melayang. Jam mulai, jam selesai, dan lama adalah tombol yang membuka pengaturannya. Kategori berupa ikon bulat, diurutkan dari yang paling sering dipakai, dengan jam selesainya ("s.d. 05:00"). Di HP satu baris yang digeser ke samping, di laptop semuanya tampil.
+- **Ikon kategori** ditebak dari nama (`src/lib/category-icon.ts`). Yang tidak dikenali memakai huruf depan, karena database tidak menyimpan ikon.
+- **Menyambung:** tampilan hari tetap pas 00:00–24:00, dan di bawahnya langsung hari besok. Tarikan yang ditahan di tepi bawah menggulir kalender. Di tampilan minggu, tarik ke kolom sebelahnya atau tahan di bawah kolom.
+- **Satu kegiatan di layar, dua baris di database:** dipecah di tengah malam saat disimpan, disambung lagi saat dibaca kalau kategori, judul, dan catatannya sama. Hapus, ganti, pindah, dan urungkan berlaku untuk keduanya. Selesai paling lambat 23:45 besok.
+- **Kebiasaan lama tidur** dihitung dari tidur utuh, bukan dari potongannya.
+- **Setelah popup ditutup** kalender kembali ke hari semula.
+- **Di Detail**, jam selesai yang lebih kecil dari jam mulai menunggu tombol "Lanjut sampai … besok", karena bisa jadi jamnya belum selesai diketik.
+
+Pilihan yang ditolak: popup Penggaris, Ubin, Balok, Roda, dan Saran; kalender Ekor malam (tidur lewat jam 6 tidak muat) dan Dua hari (kolom sempit di HP).
+
 ## Aplikasi Android
 
 Dibuat 1 Januari 2027, tanpa perubahan database.

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { categoryIcon } from "./category-icon.ts";
 import { moveItem } from "./order.ts";
-import { type DayBlock, categoryHabits, draftAt, fits, mergeDay, nextFree, placeDraft, resizeEdge, sameBlocks, sharedRoomAt, sideBlocks } from "./timeline.ts";
+import { type DayBlock, categoryHabits, draftAt, fits, joinNights, mergeDay, nextFree, placeDraft, resizeEdge, sameBlocks, settle, sharedRoomAt, sideBlocks, splitNights } from "./timeline.ts";
 
 const block = (start: number, end: number, title = "Kerja"): DayBlock =>
   ({ start_minute: start, end_minute: end, category_id: "c", title, note: null });
@@ -145,4 +146,73 @@ test("moveItem renumbers and reports only changed rows", () => {
   assert.deepEqual(next.map((item) => item.id), ["b", "a", "c"]);
   assert.deepEqual(changed.map((item) => item.id), ["b", "a"]);
   assert.deepEqual(moveItem(list, "a", -1).changed, []);
+});
+
+const on = (activity_date: string, start: number, end: number, title = "Tidur", note: string | null = null) =>
+  ({ ...block(start, end, title), note, activity_date });
+const TWO_DAYS = { from: 0, to: 2865 };
+
+test("an activity past midnight is stored as two blocks and read back as one", () => {
+  const night = on("2026-12-31", 1320, 1680);
+  const rows = [on("2026-12-31", 1320, 1440), on("2027-01-01", 0, 240)];
+  assert.deepEqual(splitNights([night]), rows);
+  assert.deepEqual(joinNights(rows), [night]);
+  assert.deepEqual(splitNights([on("2026-12-31", 1320, 1440)]), [on("2026-12-31", 1320, 1440)]);
+});
+
+test("only the same activity on the next day is joined", () => {
+  const tonight = on("2026-12-31", 1320, 1440);
+  for (const other of [on("2027-01-01", 0, 240, "Kerja"), on("2027-01-01", 0, 240, "Tidur", "catatan"), on("2027-01-01", 15, 240), on("2027-01-02", 0, 240), on("2027-01-01", 0, 1440)]) {
+    assert.equal(joinNights([tonight, other]).length, 2);
+  }
+  assert.equal(joinNights([tonight, on("2027-01-01", 0, 240)], () => false).length, 2);
+});
+
+test("consecutive nights are joined separately", () => {
+  const nights = [on("2026-12-30", 1320, 1680), on("2026-12-31", 1380, 1800)];
+  assert.deepEqual(joinNights(splitNights(nights)), nights);
+});
+
+test("two equal activities at midnight never share one morning", () => {
+  const rows = [on("2026-12-31", 1320, 1440), on("2026-12-31", 1380, 1440), on("2027-01-01", 0, 240)];
+  assert.deepEqual(joinNights(rows).map((item) => item.end_minute), [1680, 1440]);
+});
+
+test("an activity belongs to the day it starts on", () => {
+  assert.deepEqual(settle(on("2026-12-31", 1500, 1560)), on("2027-01-01", 60, 120));
+  assert.deepEqual(settle(on("2027-01-01", -60, 30)), on("2026-12-31", 1380, 1470));
+  const same = on("2027-01-01", 0, 240);
+  assert.equal(settle(same), same);
+});
+
+test("a drag goes past midnight up to the next activity of tomorrow", () => {
+  const evening = on("2026-12-31", 1320, 1380);
+  const breakfast = on("2026-12-31", 1440 + 390, 1440 + 420, "Makan");
+  const day = [evening, breakfast];
+  assert.deepEqual(times(resizeEdge(day, evening, "end", 1680, new Set(), TWO_DAYS))[0], [1320, 1680]);
+  assert.deepEqual(times(resizeEdge(day, evening, "end", 2400, new Set(), TWO_DAYS))[0], [1320, 1830]);
+  assert.deepEqual(placeDraft([breakfast], 1320, 1320, 1680, TWO_DAYS), { start: 1320, end: 1680, over: false, from: 0, to: 1830 });
+  assert.equal(draftAt([breakfast], 1320, TWO_DAYS)?.to, 1830);
+});
+
+test("the edge of last night's activity does not stop today's", () => {
+  const last = on("2027-01-01", -120, 240);
+  const work = on("2027-01-01", 240, 300, "Kerja");
+  assert.deepEqual(times(resizeEdge([last, work], work, "start", 180)), [[-120, 180], [180, 300]]);
+  assert.deepEqual(times(resizeEdge([last, work], work, "start", -60))[1][0], 0);
+});
+
+test("the usual length counts a night as one activity", () => {
+  const rows = splitNights([on("2026-12-30", 1320, 1680), on("2026-12-31", 1320, 1680)]);
+  assert.deepEqual(categoryHabits(joinNights(rows)), { c: { count: 2, minutes: 360 } });
+});
+
+test("a category gets an icon from its name, else none", () => {
+  assert.equal(categoryIcon("Tidur siang"), "sleep");
+  assert.equal(categoryIcon("Main HP"), "phone");
+  assert.equal(categoryIcon("Main game"), "game");
+  assert.equal(categoryIcon("Belajar"), "study");
+  assert.equal(categoryIcon("Shopping"), "shop");
+  assert.equal(categoryIcon("Perjalanan"), "travel");
+  assert.equal(categoryIcon("Personal"), null);
 });
