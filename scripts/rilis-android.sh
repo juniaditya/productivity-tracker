@@ -25,7 +25,17 @@ sidik=$("$alat/apksigner" verify --print-certs "$hasil" | grep -m1 -oiE 'SHA-256
 [ -n "$sidik" ] || gagal "APK tidak bertanda tangan"
 tr -d ':' < public/.well-known/assetlinks.json | grep -qi "$sidik" || gagal "kunci berbeda dari assetlinks.json; aplikasi tidak akan satu layar penuh dan tidak bisa menimpa versi lama"
 
+"$alat/aapt2" dump xmltree --file AndroidManifest.xml "$hasil" 2>/dev/null | grep -c ManageDataLauncherActivity >/dev/null || gagal "ManageDataLauncherActivity tidak ada di manifest; aplikasi akan tertutup saat dibuka"
+
 cp "$hasil" "$apk"
 echo "$kode" > "$tujuan/versiKode.txt"
 (cd "$tujuan" && sha256sum "$(basename "$apk")" > SHA256.txt)
+
+# Tombol unduh di Settings selalu menunjuk ke versi terbaru.
+mkdir -p public/unduh
+rm -f public/unduh/FocusLedger-v*.apk
+cp "$apk" public/unduh/
+cat > src/lib/android-app.json <<JSON
+{ "version": "$nama", "size": "$(( ($(stat -c %s "$apk") + 1023) / 1024 )) KB", "file": "/unduh/$(basename "$apk")" }
+JSON
 echo "Jadi: $apk"

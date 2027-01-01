@@ -6,8 +6,9 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // The manifest and assetlinks.json must open without a login: Android reads them to verify the app.
+  // These open without a login: Android reads the manifest and assetlinks.json to verify the app,
+  // and its download manager may fetch the APK without the session.
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|manifest\\.webmanifest|\\.well-known/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|manifest\\.webmanifest|\\.well-known/|.*\\.(?:svg|png|jpg|jpeg|gif|webp|apk)$).*)",
   ],
 };

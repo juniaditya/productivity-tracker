@@ -1,8 +1,11 @@
+import { Download } from "lucide-react";
 import { BackupPanel } from "@/components/backup-panel";
 import { CategoryManager } from "@/components/category-manager";
 import { SignOutButton } from "@/components/sign-out-button";
 import { SystemPreferences } from "@/components/system-preferences";
 import { ThemeToggle } from "@/components/theme-toggle";
+import androidApp from "@/lib/android-app.json";
+import { sheetButton } from "@/lib/control-styles";
 import { createClient } from "@/lib/supabase/server";
 import type { Category, DailyTarget, UserSettings } from "@/lib/types";
 
@@ -44,6 +47,14 @@ export default async function SettingsPage() {
       <section className={card} aria-label="Backup"><BackupPanel /></section>
 
       <div className="lg:hidden"><SignOutButton /></div>
+
+      <section className={`${card} flex items-center justify-between gap-4`}>
+        <div>
+          <h2 className="font-semibold">Aplikasi Android</h2>
+          <p className="text-sm text-muted-foreground">Versi {androidApp.version} · {androidApp.size}</p>
+        </div>
+        <a href={androidApp.file} download className={`${sheetButton} shrink-0 border border-border hover:bg-muted`}><Download className="size-4" aria-hidden="true" /> Unduh</a>
+      </section>
     </div>
   );
 }

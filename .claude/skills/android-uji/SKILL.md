@@ -8,7 +8,8 @@ description: Pengujian aplikasi Android Focus Ledger sebelum dikirim ke pengguna
 2. `npm test`, `npx tsc --noEmit`, `npx next build`.
 3. APK: `apksigner verify`, lalu `aapt2 dump badging` untuk nama paket, versi, izin, dan SDK.
 4. Sidik jari APK sama dengan `assetlinks.json` (diperiksa `scripts/rilis-android.sh`).
-5. Di HP: pasang menimpa versi lama, masuk, isi Timeline, tombol kembali, mode gelap, unduh dan pulihkan backup, tanpa internet.
+5. **Pasang dan buka APK-nya sebelum dikirim ke pengguna**, di HP atau emulator, lalu cek `adb logcat -b crash`. Versi 1.0.0 lolos langkah 1–4 tetapi langsung tertutup saat dibuka.
+6. Di HP: pasang menimpa versi lama, masuk, isi Timeline, tombol kembali, mode gelap, unduh dan pulihkan backup, tanpa internet.
 
 Muncul bilah alamat = verifikasi gagal: cek langkah 1 di situs yang aktif dan langkah 4, lalu pasang ulang.
 Laporkan apa yang belum diuji, terutama kalau belum dicoba di HP sungguhan.

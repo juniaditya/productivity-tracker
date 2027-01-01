@@ -275,5 +275,6 @@ Dibuat 1 Januari 2027, tanpa perubahan database.
 - **Pembaruan:** perubahan situs langsung muncul di aplikasi. APK baru hanya untuk perubahan cangkang, satu folder per versi di `rilis-android/`.
 - **Bukti kepemilikan:** `public/.well-known/assetlinks.json` berisi sidik jari kunci. Berkas itu dan `manifest.webmanifest` terbuka tanpa login.
 - **Kunci tanda tangan** disimpan pengguna, tidak di repo.
+- **Unduh:** kartu "Aplikasi Android" di bagian paling bawah Settings, berisi versi, ukuran, dan tombol Unduh. Skrip rilis memperbaruinya sendiri.
 
 Pilihan yang ditolak: `.exe` (tidak jalan di Android) dan menulis ulang aplikasi dengan Kotlin atau React Native (dua aplikasi yang harus dirawat untuk isi yang sama).

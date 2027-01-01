@@ -77,4 +77,6 @@ Acuan: bagian terakhir di [desain.md](desain.md). Rilis disetujui 26 Desember 20
 - [x] 3. Skill per tugas di `.claude/skills/`: arsitek, tampilan, keamanan, uji, rilis.
 - [x] 4. APK 1.0.0 dibangun, ditandatangani, dan diperiksa isinya.
 - [x] 5. Disetujui pengguna, lalu rilis situs.
-- [ ] 6. Coba di HP sungguhan.
+- [x] 6. Tombol unduh di bagian paling bawah Settings.
+- [x] 7. Dirilis versi 1.0.1: memperbaiki 1.0.0 yang langsung tertutup saat dibuka (ditemukan di emulator Android 14).
+- [ ] 8. Coba di HP sungguhan.
