@@ -49,8 +49,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   }
 
   function navItem(href: string, label: string, Icon: LucideIcon, mobile = false) {
-    const active = href === "/" ? pathname === "/" : pathname.startsWith(href);
     const pending = pendingHref === href;
+    // The tapped item lights up at once, also while its page is still on the way.
+    const active = pendingHref ? pending : href === "/" ? pathname === "/" : pathname.startsWith(href);
     return (
       <Link
         key={href}
@@ -58,8 +59,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         onClick={(event) => handleNavigation(event, href)}
         aria-busy={pending}
         className={mobile
-          ? `flex min-h-14 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-medium transition-colors ${active || pending ? "text-emerald-700 dark:text-emerald-300" : "text-muted-foreground"}`
-          : `flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors ${active || pending ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground" : "text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground"}`}
+          ? `flex min-h-14 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-medium transition-colors ${active ? "text-emerald-700 dark:text-emerald-300" : "text-muted-foreground"}`
+          : `flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors ${active ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground" : "text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground"}`}
       >
         {pending ? <Loader2 className={mobile ? "size-5 animate-spin" : "size-4 animate-spin"} /> : <Icon className={mobile ? "size-5" : "size-4"} />}
         {label}

@@ -260,7 +260,7 @@ Disetujui 26 Desember 2026, tanpa perubahan database.
 
 - **Baris tindakan:** Sambil, Pecah dua, Detail, dan Hapus menjadi baris abu-abu berikon di dasar popup, supaya tidak mirip tombol kategori.
 - **Menabrak dari jam kosong:** kotak baru boleh ditarik melewati kegiatan lain. Kotaknya pindah ke samping dan popup bertanya "Sambil apa?". Ditarik kembali, ia menjadi kegiatan biasa.
-- **Cara lain:** di HP, tarik langsung di atas kegiatan (tahan dulu untuk memindahkan). Di semua perangkat, tombol Sambil.
+- **Cara lain:** tombol Sambil di popup. Di HP, menarik langsung di atas kegiatan tidak lagi membuat kegiatan kedua karena sering terjadi tanpa sengaja.
 - **Batas menahan** sekitar 15 menit, supaya menempelkan dua kegiatan tetap mudah.
 - **Kegiatan lain tidak berubah.** Memperpanjang kegiatan yang tampil di samping tidak menggeser yang lain. Paling banyak dua kegiatan di jam yang sama.
 - **Yang tampil di samping** dihitung dari isinya karena database tidak menyimpannya: kategori Distraksi dulu, lalu yang jumlahnya lebih sedikit, lalu yang lebih pendek.
@@ -280,6 +280,14 @@ Disetujui 1 Januari 2027, tanpa perubahan database. Ini mengganti susunan popup 
 - **Di Detail**, jam selesai yang lebih kecil dari jam mulai menunggu tombol "Lanjut sampai … besok", karena bisa jadi jamnya belum selesai diketik.
 
 Pilihan yang ditolak: popup Penggaris, Ubin, Balok, Roda, dan Saran; kalender Ekor malam (tidur lewat jam 6 tidak muat) dan Dua hari (kolom sempit di HP).
+
+### Gerak jari dan waktu tunggu
+
+- **Tetap satu layar:** di HP 00:00–24:00 tampil sekaligus, tidak digulir (pilihan C).
+- **Geser ke samping** di tampilan hari mengganti hari. Hari di sebelahnya ikut terlihat selama digeser.
+- **Naik turun tidak membuat apa pun.** Ketuk untuk mengisi, tahan lalu tarik untuk menandai rentang jam, tahan kegiatan lalu tarik untuk memindahkan. Mouse tetap bisa langsung menarik.
+- **Minggu sebelum dan sesudahnya dibaca lebih dulu**, jadi pindah minggu biasanya tanpa menunggu. Isinya lalu dicocokkan lagi dengan server.
+- **Kerangka sesuai halaman:** Insight, Timeline, Habits, dan Settings punya bentuk masing-masing. Tanggal yang belum dibaca memakai kerangka kalender.
 
 ## Aplikasi Android
 

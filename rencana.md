@@ -78,6 +78,13 @@ Acuan: bagian terakhir di [desain.md](desain.md). Rilis disetujui 26 Desember 20
 - [x] 4. Tes, lint, build, lalu periksa di browser pada HP, tablet, dan laptop.
 - [x] 5. Disetujui pengguna, lalu rilis. Belum dicoba di HP sungguhan.
 
+## Geser hari dan kerangka muat
+
+- [x] 1. Geser ke samping, tahan untuk menandai, dan minggu di sebelahnya dibaca lebih dulu di `src/components/timeline-editor.tsx`.
+- [x] 2. Kerangka per halaman (`loading.tsx`) dan `src/components/skeleton.tsx`.
+- [x] 3. Tes, lint, build, lalu periksa di browser pada HP, tablet, dan laptop.
+- [x] 4. Disetujui pengguna, lalu rilis. Belum dicoba di HP sungguhan.
+
 # Rencana kerja: aplikasi Android
 
 - [x] 1. Identitas aplikasi di situs: manifest, ikon, dan `assetlinks.json`.

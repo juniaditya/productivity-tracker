@@ -77,9 +77,41 @@ button, a { -webkit-tap-highlight-color: transparent; }
 button { cursor: pointer; }
 ::selection { background: color-mix(in oklab, var(--primary) 28%, transparent); }
 
+/* In a layer, so that utilities such as `absolute` still win. */
+@layer components {
+  .skeleton {
+    position: relative;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--foreground) 8%, var(--card));
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .sheet-in {
     animation: sheet-in 200ms ease-out;
+  }
+  .fade-in {
+    animation: fade-in 220ms ease-out;
+  }
+  .skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--card) 70%, transparent) 50%, transparent 70%);
+    transform: translateX(-100%);
+    animation: shine 1.4s infinite;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes shine {
+  to {
+    transform: translateX(100%);
   }
 }
 
